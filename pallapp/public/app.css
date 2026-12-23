@@ -365,8 +365,9 @@ dialog ul.stoplist, .receipt { list-style: none; padding: 0; margin: 8px 0 12px;
   html:has(#pick.active) { scroll-padding: 8px 0 calc(var(--tabs-h) + env(safe-area-inset-bottom) + 256px); }
   #pick.active {
     position: sticky; bottom: calc(var(--tabs-h) + env(safe-area-inset-bottom) + 108px); z-index: 9;
-    margin: 0 -16px; padding: 10px 0 8px; background: var(--surface); border-top: 1px solid var(--border);
+    margin: auto -16px 0; padding: 10px 0 8px; background: var(--surface); border-top: 1px solid var(--border);
   }
+  .cols.lev:has(#pick.active) { flex: 1 0 auto; display: flex; flex-direction: column; }
   #pick.active > * { margin-left: 16px; margin-right: 16px; }
   #pick.active .sechead { display: none; }
   #pick.active .orderrow { margin-bottom: 8px; }
