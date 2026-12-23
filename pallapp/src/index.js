@@ -5,6 +5,13 @@ import { authenticate } from './auth.js';
 
 const EGG_PER_TRAY = 30;
 
+// Ordrenummeret kommer fra Tripletex og er ikke alltid klart når pallen leveres. Kolonnen
+// deliveries.order_ref er NOT NULL, så «mangler» lagres som denne faste verdien. Den oversettes
+// til null i alle svar fra API-et, og «MANGLER» står i revisjonsloggen til nummeret er lagt inn.
+const NO_ORDER = 'MANGLER';
+const ORDER_MISSING_SQL = `upper(d.order_ref) = '${NO_ORDER}'`;
+const orderOut = (ref) => (ref == null || ref.toUpperCase() === NO_ORDER ? null : ref);
+
 // ---------------------------------------------------------------------------
 // Hjelpere
 // ---------------------------------------------------------------------------
@@ -46,6 +53,14 @@ function cleanText(s, label, { required = false, max = 200 } = {}) {
   if (v.length > max) throw new HttpError(400, `${label} kan være maks ${max} tegn.`);
   return v || null;
 }
+
+/** Ordre-/fakturanummer. Tomt felt betyr at nummeret mangler og legges inn senere. */
+function orderRefOrMissing(v) {
+  const ref = cleanText(v, 'Ordre-/fakturanummer', { max: 60 });
+  return orderOut(ref) ?? NO_ORDER;
+}
+
+const likeArg = (s) => `%${s.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
 
 function requireReason(body) {
   return cleanText(body.reason, 'Årsak til endringen', { required: true, max: 300 });
@@ -173,6 +188,8 @@ const PALLET_SELECT = `
 function shapePallet(r) {
   return {
     ...r,
+    order_ref: orderOut(r.order_ref),
+    order_missing: !!r.delivery_id && orderOut(r.order_ref) === null,
     blocked: !!r.blocked,
     voided: !!r.voided,
     eggs: r.trays * EGG_PER_TRAY,
@@ -187,11 +204,19 @@ async function searchPallets(env, q, maxLimit = 1000) {
   if (q.get('no')) {
     const no = normalizePalletNo(q.get('no'));
     where.push(`p.pallet_no LIKE ? ESCAPE '\\'`);
-    args.push(`%${no.replace(/[\\%_]/g, (c) => '\\' + c)}%`);
+    args.push(likeArg(no));
   }
   if (q.get('order')) {
-    where.push(`d.order_ref LIKE ? ESCAPE '\\'`);
-    args.push(`%${q.get('order').trim().replace(/[\\%_]/g, (c) => '\\' + c)}%`);
+    where.push(`d.order_ref LIKE ? ESCAPE '\\' AND NOT ${ORDER_MISSING_SQL}`);
+    args.push(likeArg(q.get('order').trim()));
+  }
+  // Fritekst: hvert ord må finnes i pallnummer, butikknavn eller ordrenummer.
+  const words = (q.get('q') || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length > 8) throw new HttpError(400, 'Søket har for mange ord (maks 8).');
+  for (const w of words) {
+    where.push(`(p.pallet_no LIKE ? ESCAPE '\\' OR s.name_key LIKE ? ESCAPE '\\'
+      OR (d.order_ref LIKE ? ESCAPE '\\' AND NOT ${ORDER_MISSING_SQL}))`);
+    args.push(likeArg(normalizePalletNo(w)), likeArg(w.toLocaleLowerCase('nb')), likeArg(w));
   }
   if (q.get('store')) {
     where.push('d.store_id = ?');
@@ -222,6 +247,7 @@ async function searchPallets(env, q, maxLimit = 1000) {
     lager: 'p.delivery_id IS NULL AND p.voided = 0', // på lager, også sperrede
     leverbar: 'p.delivery_id IS NULL AND p.voided = 0 AND p.blocked = 0',
     levert: 'p.delivery_id IS NOT NULL',
+    mangler: `p.delivery_id IS NOT NULL AND ${ORDER_MISSING_SQL}`, // levert uten ordrenummer
     sperret: 'p.blocked = 1 AND p.voided = 0',
     annullert: 'p.voided = 1',
   };
@@ -231,10 +257,15 @@ async function searchPallets(env, q, maxLimit = 1000) {
     where.push(STATUS_SQL[status]);
   }
 
+  // sort=levering: på lager først, deretter leveringene med nyeste dato øverst.
+  const order = q.get('sort') === 'levering'
+    ? `CASE WHEN p.delivery_id IS NOT NULL THEN 1 WHEN p.voided = 1 THEN 2 ELSE 0 END,
+       d.delivery_date DESC, d.id DESC, p.id DESC`
+    : 'p.created_at DESC, p.id DESC';
   const limit = Math.min(Number(q.get('limit')) || 200, maxLimit);
   const sql = `${PALLET_SELECT}
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-    ORDER BY p.created_at DESC, p.id DESC
+    ORDER BY ${order}
     LIMIT ${limit + 1}`;
   const { results } = await env.DB.prepare(sql).bind(...args).all();
   return {
@@ -284,7 +315,7 @@ async function palletHistory(env, pallet) {
       )
         .bind(...ids)
         .all()
-    ).results;
+    ).results.map((d) => ({ ...d, order_ref: orderOut(d.order_ref) }));
   }
   let recalls = [];
   if (recallIds.size) {
@@ -392,6 +423,7 @@ function osloTime(iso) {
   }).format(new Date(iso));
   return `${fmtDate(t.slice(0, 10))} ${t.slice(11, 16)}`;
 }
+const orderCell = (p) => (p.order_missing ? 'Mangler' : p.order_ref || '');
 const STATUS_LABEL = { lager: 'På lager', levert: 'Levert', annullert: 'Annullert' };
 
 function recallCsv(o) {
@@ -416,7 +448,7 @@ function recallCsv(o) {
       p.blocked ? 'Ja' : 'Nei',
       p.store_name || '',
       fmtDate(p.delivery_date),
-      p.order_ref || '',
+      orderCell(p),
       p.store_id ? (n ? 'Ja' : 'Nei') : '',
       n ? fmtDate(n.notified_date) : '',
       n?.note || '',
@@ -434,7 +466,7 @@ function deliveryLine(b) {
   return {
     ids: requireIdList(b?.pallet_ids, 'pall'),
     storeId: requireId(b?.store_id, 'butikk'),
-    orderRef: cleanText(b?.order_ref, 'Ordre-/fakturanummer', { required: true, max: 60 }),
+    orderRef: orderRefOrMissing(b?.order_ref),
   };
 }
 
@@ -493,7 +525,10 @@ async function createDeliveries(env, user, date, lines) {
       // Skal ikke kunne skje; varsle tydelig hvis det gjør det.
       throw new HttpError(500, 'Leveringen ble lagret, men antall paller stemmer ikke. Kontroller i Oversikt.');
     }
-    out.push({ delivery: { ...delivery, store_name: stores.get(l.storeId) }, pallets });
+    out.push({
+      delivery: { ...delivery, order_ref: orderOut(delivery.order_ref), store_name: stores.get(l.storeId) },
+      pallets,
+    });
   }
   return out;
 }
@@ -519,7 +554,12 @@ async function route(request, env, user) {
 
   // --- Butikker ---
   if (path === '/api/stores' && method === 'GET') {
-    const { results } = await db.prepare('SELECT * FROM stores ORDER BY name COLLATE NOCASE').all();
+    const { results } = await db
+      .prepare(
+        `SELECT s.*, (SELECT max(d.delivery_date) FROM deliveries d WHERE d.store_id = s.id) AS last_delivery
+         FROM stores s ORDER BY s.name COLLATE NOCASE`,
+      )
+      .all();
     return json({ stores: results });
   }
   if (path === '/api/stores' && method === 'POST') {
@@ -553,6 +593,18 @@ async function route(request, env, user) {
     ]);
     if (!r.results.length) throw new HttpError(404, 'Fant ikke butikken.');
     return json({ store: r.results[0] });
+  }
+
+  // --- Påminnelse i Oversikt ---
+  if (path === '/api/summary' && method === 'GET') {
+    // Leveringer uten paller (alle fjernet som feilført) trenger ikke ordrenummer.
+    const { n } = await db
+      .prepare(
+        `SELECT count(*) AS n FROM deliveries d
+         WHERE ${ORDER_MISSING_SQL} AND EXISTS (SELECT 1 FROM pallets p WHERE p.delivery_id = d.id)`,
+      )
+      .first();
+    return json({ missing_orders: n });
   }
 
   // --- Paller ---
@@ -592,7 +644,7 @@ async function route(request, env, user) {
       rows.push([
         p.pallet_no, fmtDate(p.lay_from), fmtDate(p.lay_to), p.trays, p.eggs, fmtDate(p.packed_date), p.created_by,
         STATUS_LABEL[p.status], p.blocked ? 'Ja' : 'Nei', p.recall_ids.map((id) => recalls.get(id)).join(', '),
-        p.store_name || '', p.order_ref || '', fmtDate(p.delivery_date),
+        p.store_name || '', orderCell(p), fmtDate(p.delivery_date),
         osloTime(p.updated_at || p.created_at), p.updated_by || p.created_by,
       ]);
     }
@@ -698,19 +750,44 @@ async function route(request, env, user) {
     const b = await readBody(request);
     const reason = requireReason(b);
     const storeId = requireId(b.store_id, 'butikk');
-    const orderRef = cleanText(b.order_ref, 'Ordre-/fakturanummer', { required: true, max: 60 });
+    // Utelatt ordrenummer = behold det som står der (noen andre kan ha lagt det inn i mellomtiden).
+    const orderRef = b.order_ref === undefined ? null : orderRefOrMissing(b.order_ref);
     const date = requireDate(b.delivery_date, 'Leveringsdato');
     const store = await db.prepare('SELECT id FROM stores WHERE id = ?').bind(storeId).first();
     if (!store) throw new HttpError(400, 'Velg en butikk.');
     const [r] = await write(env, user, 'rettet', reason, [
       db
         .prepare(
-          `UPDATE deliveries SET store_id = ?, order_ref = ?, delivery_date = ?,
+          `UPDATE deliveries SET store_id = ?, order_ref = COALESCE(?, order_ref), delivery_date = ?,
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_by = ? WHERE id = ? RETURNING *`,
         )
         .bind(storeId, orderRef, date, user, id),
     ]);
     if (!r.results.length) throw new HttpError(404, 'Fant ikke leveringen.');
+    return json({ delivery: { ...r.results[0], order_ref: orderOut(r.results[0].order_ref) } });
+  }
+
+  if (seg[1] === 'deliveries' && seg.length === 4 && seg[3] === 'order' && method === 'POST') {
+    // Legg inn ordrenummer som manglet da leveringen ble registrert. Dette er ikke en rettelse,
+    // så årsak kreves ikke. Et nummer som allerede står der, kan bare endres via PUT med årsak.
+    const id = requireId(seg[2], 'levering');
+    const b = await readBody(request);
+    const orderRef = orderOut(cleanText(b.order_ref, 'Ordre-/fakturanummer', { required: true, max: 60 }));
+    if (!orderRef) throw new HttpError(400, 'Ordre-/fakturanummer må fylles ut.');
+    const [r] = await write(env, user, 'ordrenummer lagt inn', null, [
+      db
+        .prepare(
+          `UPDATE deliveries AS d SET order_ref = ?,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_by = ?
+           WHERE d.id = ? AND ${ORDER_MISSING_SQL} RETURNING id, order_ref`,
+        )
+        .bind(orderRef, user, id),
+    ]);
+    if (!r.results.length) {
+      const d = await db.prepare('SELECT order_ref FROM deliveries WHERE id = ?').bind(id).first();
+      if (!d) throw new HttpError(404, 'Fant ikke leveringen.');
+      throw new HttpError(409, `Leveringen har allerede ordrenummer ${d.order_ref}. Bruk «Rett levering» for å endre det.`);
+    }
     return json({ delivery: r.results[0] });
   }
 

@@ -474,8 +474,8 @@ test('leveringsrute: én feil stopper hele ruten (alt eller ingenting)', async (
   ]);
   assert.equal(r.status, 400);
   assert.match(r.data.error, /flere leveringer/);
-  // Manglende ordrenummer, ukjent butikk, tom rute
-  assert.equal((await batch([{ store_id: storeA.id, order_ref: ' ', pallet_ids: [a] }])).status, 400);
+  // For langt ordrenummer, ukjent butikk, tom rute
+  assert.equal((await batch([{ store_id: storeA.id, order_ref: 'X'.repeat(61), pallet_ids: [a] }])).status, 400);
   assert.equal((await batch([{ store_id: 999999, order_ref: 'X', pallet_ids: [a] }])).status, 400);
   assert.equal((await batch([])).status, 400);
 
@@ -559,6 +559,116 @@ test('søk på leveringsdato og status', async () => {
   // Eksporten følger de samme filtrene
   const csv = await (await fetch(`${BASE}/api/pallets.csv?dfrom=${tomorrow}&status=levert`, { headers: { 'X-Dev-User': 'a@b.no' } })).text();
   assert.equal(csv.trim().split('\r\n').length, 4);
+});
+
+test('levering uten ordrenummer: lagres, vises som mangler, og nummeret legges inn etterpå', async () => {
+  for (const no of ['95001', '95002', '95003']) await newPallet(no);
+  const [a, b, c] = [await idOf('95001'), await idOf('95002'), await idOf('95003')];
+  const missing = async () => (await call('GET', '/api/pallets?status=mangler&limit=1000')).data.pallets.map((p) => p.pallet_no).sort();
+  const before = (await call('GET', '/api/summary')).data;
+
+  // Tomt, utelatt og «mangler» betyr alle det samme
+  const r = await call('POST', '/api/deliveries/batch', {
+    delivery_date: daysAgo(40),
+    deliveries: [
+      { store_id: storeA.id, order_ref: ' ', pallet_ids: [a] },
+      { store_id: storeB.id, pallet_ids: [b] },
+      { store_id: storeB.id, order_ref: 'Mangler', pallet_ids: [c] },
+    ],
+  }, 'per@gard.no');
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.deepEqual(r.data.deliveries.map((d) => d.delivery.order_ref), [null, null, null]);
+  assert.deepEqual(await missing(), ['95001', '95002', '95003']);
+  const [d1, d2, d3] = r.data.deliveries.map((d) => d.delivery.id);
+  const p1 = (await call('GET', `/api/pallets/${a}`)).data.pallet;
+  assert.equal(p1.status, 'levert');
+  assert.equal(p1.order_ref, null);
+  assert.equal(p1.order_missing, true);
+  assert.equal((await call('GET', `/api/pallets/${await idOf('91004')}`)).data.pallet.order_missing, false); // på lager
+  const mid = (await call('GET', '/api/summary')).data;
+  assert.equal(mid.missing_orders, before.missing_orders + 3);
+
+  // Markeringen kan ikke forveksles med et ordrenummer i søk, og står tydelig i Excel
+  assert.equal((await call('GET', '/api/pallets?order=mangler')).data.pallets.length, 0);
+  assert.equal((await call('GET', '/api/pallets?q=mangler')).data.pallets.length, 0);
+  const csv = await (await fetch(`${BASE}/api/pallets.csv?no=95001`, { headers: { 'X-Dev-User': 'a@b.no' } })).text();
+  assert.match(csv, /;Mangler;/);
+
+  // Legg inn nummeret, uten årsak, men logget med bruker
+  let x = await call('POST', `/api/deliveries/${d1}/order`, { order_ref: ' ' });
+  assert.equal(x.status, 400);
+  x = await call('POST', `/api/deliveries/${d1}/order`, { order_ref: 'mangler' });
+  assert.equal(x.status, 400);
+  x = await call('POST', `/api/deliveries/${d1}/order`, { order_ref: 'TX-10' }, 'kari@gard.no');
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  const detail = (await call('GET', `/api/pallets/${a}`)).data;
+  assert.equal(detail.pallet.order_ref, 'TX-10');
+  assert.equal(detail.pallet.order_missing, false);
+  const log = detail.history.find((h) => h.action === 'ordrenummer lagt inn');
+  assert.equal(log.user, 'kari@gard.no');
+  assert.equal(JSON.parse(log.new_values).order_ref, 'TX-10');
+
+  // Et nummer som står der, kan ikke overskrives denne veien
+  x = await call('POST', `/api/deliveries/${d1}/order`, { order_ref: 'TX-99' });
+  assert.equal(x.status, 409);
+  assert.match(x.data.error, /TX-10/);
+  assert.equal((await call('POST', '/api/deliveries/999999/order', { order_ref: 'TX-1' })).status, 404);
+
+  // To som legger inn samtidig: nøyaktig én lykkes
+  const race = await Promise.all(['K-1', 'K-2', 'K-3', 'K-4'].map((o) => call('POST', `/api/deliveries/${d2}/order`, { order_ref: o })));
+  assert.equal(race.filter((y) => y.status === 200).length, 1);
+  assert.equal(race.filter((y) => y.status === 409).length, 3);
+
+  // «Rett levering» uten ordrenummer i forespørselen beholder det som står der
+  x = await call('PUT', `/api/deliveries/${d1}`, { store_id: storeB.id, delivery_date: daysAgo(41), reason: 'Feil butikk' });
+  assert.equal(x.data.delivery.order_ref, 'TX-10');
+  x = await call('PUT', `/api/deliveries/${d3}`, { store_id: storeB.id, delivery_date: daysAgo(41), reason: 'Feil dato' });
+  assert.equal(x.data.delivery.order_ref, null);
+  assert.deepEqual(await missing(), ['95003']);
+
+  // En levering som er tømt for paller, står ikke igjen som manglende
+  await call('POST', `/api/pallets/${c}/undeliver`, { reason: 'Feilført' });
+  assert.equal((await call('GET', '/api/summary')).data.missing_orders, before.missing_orders);
+});
+
+test('ett søkefelt finner pallnummer, butikk og ordrenummer', async () => {
+  const nos = async (q) => {
+    const r = await call('GET', `/api/pallets?q=${encodeURIComponent(q)}&limit=1000`);
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    return r.data.pallets.map((p) => p.pallet_no).sort();
+  };
+  const ny = await call('POST', '/api/stores', { name: 'Kiwi Ørsta Vallabøen' });
+  await newPallet('96001');
+  await newPallet('96002');
+  await call('POST', '/api/deliveries', { pallet_ids: [await idOf('96001')], store_id: ny.data.store.id, order_ref: 'Q-77', delivery_date: today() });
+  assert.deepEqual(await nos('96001'), ['96001']);
+  assert.deepEqual(await nos('9600'), ['96001', '96002']);
+  assert.deepEqual(await nos('q-77'), ['96001']);
+  assert.deepEqual(await nos('ØRSTA'), ['96001']);            // norske bokstaver, uavhengig av store/små
+  assert.deepEqual(await nos('vallabøen kiwi'), ['96001']);   // rekkefølgen er likegyldig
+  assert.deepEqual(await nos('kiwi 96002'), []);              // alle ord må treffe
+  assert.deepEqual(await nos('%'), []);                       // jokertegn er vanlig tekst
+  assert.equal((await call('GET', '/api/pallets?q=a+b+c+d+e+f+g+h+i')).status, 400);
+  const s = (await call('GET', '/api/stores')).data.stores.find((x) => x.id === ny.data.store.id);
+  assert.equal(s.last_delivery, today());
+});
+
+test('sortering for Oversikt: lager først, så nyeste levering, og hver levering samlet', async () => {
+  const list = (await call('GET', '/api/pallets?sort=levering&limit=1000')).data.pallets;
+  const rank = { lager: 0, levert: 1, annullert: 2 };
+  const seen = new Set();
+  for (let i = 1; i < list.length; i++) {
+    const [p, n] = [list[i - 1], list[i]];
+    assert.ok(rank[p.status] <= rank[n.status]);
+    if (p.status === 'levert' && n.status === 'levert') {
+      assert.ok(p.delivery_date >= n.delivery_date);
+      if (p.delivery_id !== n.delivery_id) {
+        assert.ok(!seen.has(n.delivery_id));
+        seen.add(p.delivery_id);
+      }
+    }
+  }
+  assert.ok(list.some((p) => p.status === 'annullert'));
 });
 
 test('skriveoperasjoner uten JSON avvises', async () => {

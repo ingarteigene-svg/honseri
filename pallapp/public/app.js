@@ -1,6 +1,6 @@
 // Pallsporing – Klokkargarden. Grensesnitt (ingen rammeverk, ingen byggesteg).
-// All data lagres i den felles databasen via /api. Nettleseren husker bare
-// sist brukte verpedato/antall brett for å spare tasting.
+// All data lagres i den felles databasen via /api. Nettleseren husker bare sist brukte
+// verpedato/antall brett, og en påbegynt leveringsrute som ikke er registrert ennå.
 
 const EGG_PER_TRAY = 30;
 const PALLET_SIZES = [200, 228];
@@ -13,6 +13,7 @@ let me = { user: '' };
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Oslo' }).format(new Date());
 let renderedDay = today();
 let deliveryDateMemo = null; // sist valgte leveringsdato samme dag
+let onResume = null; // kjøres når appen tas fram igjen (settes av skjermbildet som vises)
 
 // ---------------------------------------------------------------------------
 // Hjelpere
@@ -41,9 +42,34 @@ const fmtDate = (s) => (s ? `${s.slice(8, 10)}.${s.slice(5, 7)}.${s.slice(0, 4)}
 const period = (a, b) => (a === b ? fmtDate(a) : `${fmtDate(a)} – ${fmtDate(b)}`);
 const fmtTime = (iso) =>
   new Date(iso).toLocaleString('nb-NO', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Oslo' });
+const weekday = new Intl.DateTimeFormat('nb-NO', { weekday: 'long', timeZone: 'UTC' });
+const addDays = (s, n) => new Date(Date.parse(`${s}T12:00:00Z`) + n * 864e5).toISOString().slice(0, 10);
+/** «23.12», med årstall når det ikke er i år. */
+const shortDate = (s) => (s.slice(0, 4) === today().slice(0, 4) ? `${s.slice(8, 10)}.${s.slice(5, 7)}` : fmtDate(s));
+const shortPeriod = (a, b) => (a === b ? shortDate(a) : a.slice(0, 7) === b.slice(0, 7) ? `${a.slice(8, 10)}.–${shortDate(b)}` : `${shortDate(a)}–${shortDate(b)}`);
+const relDay = (s) => ({ [today()]: 'I dag', [addDays(today(), 1)]: 'I morgen', [addDays(today(), -1)]: 'I går' })[s];
+const dayName = (s) => {
+  const wd = weekday.format(new Date(`${s}T12:00:00Z`));
+  return `${relDay(s) || wd[0].toUpperCase() + wd.slice(1)} ${shortDate(s)}`;
+};
+const longDate = (s) => `${relDay(s) ? `${relDay(s).toLowerCase()}, ` : ''}${weekday.format(new Date(`${s}T12:00:00Z`))} ${fmtDate(s)}`;
+const count = (n, one, many) => `${num(n)} ${n === 1 ? one : many}`;
+const trayTotal = (list) => list.reduce((n, p) => n + p.trays, 0);
+/** «4 × 200, 2 × 228» – lagerbeholdning fordelt på pallstørrelse. */
+const sizeSplit = (list) => {
+  const n = new Map();
+  for (const p of list) n.set(p.trays, (n.get(p.trays) || 0) + 1);
+  return [...n].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t, k]) => `${k} × ${num(t)}`).join(', ') + (n.size > 3 ? ' m.m.' : '');
+};
+const orderText = (p) => p.order_ref || (p.order_missing ? 'Mangler' : '–');
 const eggs = (trays) => `${num(trays)} brett (${num(trays * EGG_PER_TRAY)} egg)`;
 
-class ApiError extends Error {}
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function api(method, path, body) {
   let res;
@@ -59,7 +85,7 @@ async function api(method, path, body) {
     throw new ApiError(
       method === 'GET'
         ? 'Får ikke kontakt med serveren. Sjekk nettet og prøv igjen.'
-        : 'Får ikke kontakt med serveren. Ingenting ble lagret – sjekk nettet og prøv igjen.',
+        : 'Fikk ikke bekreftet lagringen. Sjekk nettet og prøv igjen. Samme pall kan ikke lagres to ganger.',
     );
   }
   if (res.type === 'opaqueredirect' || res.status === 401) {
@@ -77,7 +103,7 @@ async function api(method, path, body) {
     throw new ApiError('Ingen tilgang eller utløpt innlogging. Last siden på nytt. Ingenting ble lagret.');
   }
   if (!res.ok || !data) {
-    throw new ApiError(data?.error || `Serverfeil (${res.status}). Ingenting ble lagret.`);
+    throw new ApiError(data?.error || `Serverfeil (${res.status}). Ingenting ble lagret.`, res.status);
   }
   return data;
 }
@@ -104,6 +130,30 @@ function setMsg(container, node) {
 
 function field(label, input, hint) {
   return h('label', { class: 'field' }, h('span', { class: 'lbl' }, label), input, hint ? h('div', { class: 'hint' }, hint) : null);
+}
+
+function setTitle(t) {
+  document.getElementById('title').textContent = t;
+  document.title = `${t} – Pallsporing`;
+}
+
+const sectionHead = (title, note) => h('div', { class: 'sechead' }, h('h2', {}, title), h('span', { class: 'muted' }, note));
+
+/** Pall som liten brikke: nummer, brett og verpedato. Åpner pallsiden. */
+const palletLink = (p) => h('a', { class: `pal${p.blocked ? ' sperret' : ''}${p.voided ? ' void' : ''}`, href: `#pall/${p.id}` },
+  h('b', {}, p.pallet_no), h('small', {}, p.blocked ? 'Sperret' : p.recall_ids.length ? 'Berørt' : `${num(p.trays)} · ${shortPeriod(p.lay_from, p.lay_to)}`));
+
+/** Rad med store valgknapper der ett valg er aktivt. */
+function segment(options, onPick, extra = '') {
+  const btns = options.map(([v, t, sub]) => h('button', { type: 'button', class: 'seg', 'data-v': v, onclick: () => onPick(v) },
+    h('b', {}, t), sub ? h('small', {}, sub) : null));
+  return {
+    el: h('div', { class: `segs ${extra}`, style: `--n:${options.length}` }, btns),
+    set: (v) => btns.forEach((b, i) => {
+      b.classList.toggle('on', options[i][0] === v);
+      b.setAttribute('aria-pressed', String(options[i][0] === v));
+    }),
+  };
 }
 
 function badges(p) {
@@ -142,9 +192,11 @@ function render(...children) {
   view.replaceChildren(...clean(children));
 }
 
-function openDialog(...children) {
-  dialog.replaceChildren(...clean(children));
+function openDialog(title, ...children) {
+  // Fokus settes på overskriften, slik at dialogen alltid åpnes fra toppen.
+  dialog.replaceChildren(h('h2', { class: 'dialogtitle', tabIndex: -1, autofocus: true }, title), ...clean(children));
   dialog.showModal();
+  dialog.scrollTop = 0;
 }
 function closeDialog() {
   dialog.close();
@@ -168,140 +220,152 @@ function storeOptions(stores, selected, emptyLabel = 'Velg butikk …') {
 // ---------------------------------------------------------------------------
 
 async function viewNew() {
+  setTitle('Ny pall');
   const last = store.get('pall.sist') || {};
   const sameDay = last.dato === today();
-  const result = h('div', { id: 'result' });
 
+  // --- Pallnummer: neste nummer vises stort, slik det står på kortet ---
+  let next = null;      // forslag fra serveren
+  let manual = false;   // brukeren skriver nummeret selv
+  const bigNo = h('div', { class: 'bigno', id: 'next_no' }, '…');
   const no = h('input', {
     class: 'big', id: 'pallet_no', inputMode: 'numeric', autocomplete: 'off', autocapitalize: 'characters',
-    enterKeyHint: 'done', maxLength: 20, required: true, 'aria-label': 'Pallnummer',
+    enterKeyHint: 'done', maxLength: 20, 'aria-label': 'Pallnummer', oninput: () => upd(),
   });
-  const from = h('input', { type: 'date', id: 'lay_from', required: true, max: today(), value: sameDay && last.fra ? last.fra : today() });
-  const to = h('input', { type: 'date', id: 'lay_to', max: today(), value: sameDay && last.til ? last.til : from.value });
-  const multi = sameDay && last.til && last.til !== last.fra;
-  const toWrap = field('Verpedato til', to);
-  toWrap.classList.toggle('hidden', !multi);
-  const toggle = h('button', {
-    type: 'button', class: 'btn-link',
-    onclick: () => {
-      const show = toWrap.classList.contains('hidden');
-      toWrap.classList.toggle('hidden', !show);
-      if (!show) to.value = from.value;
-      toggle.textContent = show ? 'Bare én verpedag' : 'Flere verpedager?';
-    },
-  }, multi ? 'Bare én verpedag' : 'Flere verpedager?');
-  from.addEventListener('change', () => {
-    if (toWrap.classList.contains('hidden') || to.value < from.value) to.value = from.value;
-  });
-
-  // Pallstørrelse: 200 eller 228 brett med ett trykk, «Annet antall» for unntak.
-  let trays = PALLET_SIZES.includes(last.brett) ? last.brett : null;
-  const other = h('input', { id: 'trays_other', inputMode: 'numeric', pattern: '[0-9]*', 'aria-label': 'Annet antall brett' });
-  const otherWrap = h('div', { class: 'hidden', style: 'margin-top:10px' }, other);
-  const eggHint = h('div', { class: 'hint' });
-  const sizeBtns = PALLET_SIZES.map((n) => h('button', {
-    type: 'button', class: 'size', 'data-size': n, 'aria-pressed': 'false',
-    onclick: () => { trays = n; otherWrap.classList.add('hidden'); other.value = ''; updHint(); },
-  }, h('b', {}, String(n)), h('span', {}, 'brett')));
-  const otherBtn = h('button', { type: 'button', class: 'btn-link', onclick: () => {
-    trays = 'annet'; otherWrap.classList.remove('hidden'); other.focus(); updHint();
-  } }, 'Annet antall');
-  if (Number.isInteger(last.brett) && !PALLET_SIZES.includes(last.brett)) {
-    trays = 'annet';
-    other.value = last.brett;
-    otherWrap.classList.remove('hidden');
-  }
-  const trayValue = () => (trays === 'annet' ? Number(other.value) : trays);
-  function updHint() {
-    sizeBtns.forEach((b) => {
-      const on = Number(b.dataset.size) === trays;
-      b.classList.toggle('on', on);
-      b.setAttribute('aria-pressed', String(on));
-    });
-    const n = trayValue();
-    eggHint.textContent = Number.isInteger(n) && n > 0 ? `= ${num(n * EGG_PER_TRAY)} egg` : 'Velg pallstørrelse';
-  }
-  other.addEventListener('input', updHint);
-  updHint();
-
-  // Forslag til neste pallnummer (kortene er løpende). Fylles inn først når brukeren trykker,
-  // slik at nummeret alltid kontrolleres mot kortet.
-  const nextBtn = h('button', { type: 'button', id: 'next_no', class: 'btn-sm hidden', style: 'margin:-6px 0 16px', onclick: () => {
-    no.value = nextBtn.dataset.no;
-    no.focus();
+  const switchBtn = h('button', { type: 'button', class: 'btn-link', id: 'other_no', onclick: () => {
+    manual = !manual;
+    no.value = '';
+    upd();
+    if (manual) no.focus();
   } });
+  const noHint = h('span');
+  const noCard = h('div', { class: 'card nocard' }, bigNo, no, h('div', { class: 'nohint' }, noHint, ' ', switchBtn));
+  const noValue = () => (manual || !next ? no.value.trim() : next);
+
   async function loadNext() {
     try {
-      const { next } = await api('GET', '/api/next-pallet-no');
-      nextBtn.dataset.no = next || '';
-      nextBtn.textContent = next ? `Bruk neste nummer: ${next}` : '';
-      nextBtn.classList.toggle('hidden', !next);
-    } catch {
-      nextBtn.classList.add('hidden');
-    }
+      next = (await api('GET', '/api/next-pallet-no')).next;
+    } catch { /* behold forrige forslag; serveren stopper uansett et nummer som er brukt */ }
+    upd();
   }
 
-  const save = h('button', { type: 'submit', class: 'btn-primary btn-block' }, 'Lagre pall');
-  const todayList = h('div');
+  // --- Verpedato: i går, i dag, eller egne datoer ---
+  const yesterday = addDays(today(), -1);
+  const from = h('input', { type: 'date', id: 'lay_from', max: today(), value: today() });
+  const to = h('input', { type: 'date', id: 'lay_to', max: today() });
+  let day = 'idag';
+  if (sameDay && last.fra) {
+    const single = !last.til || last.til === last.fra;
+    day = single && last.fra === today() ? 'idag' : single && last.fra === yesterday ? 'igar' : 'annen';
+    from.value = last.fra;
+    to.value = single ? '' : last.til;
+  }
+  const dayBtns = segment([
+    ['igar', 'I går', shortDate(yesterday)],
+    ['idag', 'I dag', shortDate(today())],
+  ], (v) => { day = v; upd(); });
+  const dayLink = h('button', { type: 'button', class: 'btn-link', id: 'other_day', onclick: () => { day = 'annen'; upd(); } },
+    'Annen dato eller flere dager');
+  const dayBox = h('div', { class: 'row daterow' }, field('Verpet fra', from), field('Til (hvis flere dager)', to));
+  const layFrom = () => (day === 'idag' ? today() : day === 'igar' ? yesterday : from.value);
+  const layTo = () => (day === 'annen' && to.value ? to.value : layFrom());
 
-  const form = h('form', { class: 'card narrow', novalidate: true, onsubmit: async (e) => {
+  // --- Pallstørrelse ---
+  let size = PALLET_SIZES.includes(last.brett) ? last.brett : null;
+  const other = h('input', { id: 'trays_other', inputMode: 'numeric', pattern: '[0-9]*', 'aria-label': 'Annet antall brett', placeholder: 'Antall brett', oninput: () => upd() });
+  const sizeBtns = segment(PALLET_SIZES.map((n) => [n, String(n), 'brett']), (v) => { size = v; upd(); }, 'big');
+  const otherLink = h('button', { type: 'button', class: 'btn-link', id: 'other_size', onclick: () => { size = 'annet'; upd(); other.focus(); } }, 'Annet antall');
+  if (Number.isInteger(last.brett) && !PALLET_SIZES.includes(last.brett)) {
+    size = 'annet';
+    other.value = last.brett;
+  }
+  const trayValue = () => (size === 'annet' ? Number(other.value) : size);
+
+  // --- Lagreknappen står fast nederst, med kvitteringen rett over ---
+  const status = h('div', { class: 'dockmsg' });
+  const save = h('button', { type: 'submit', class: 'btn-primary btn-block', id: 'save' });
+  let locked = false;
+  function upd() {
+    const auto = !manual && !!next;
+    bigNo.classList.toggle('hidden', !auto);
+    no.classList.toggle('hidden', auto);
+    bigNo.textContent = next || '';
+    noHint.textContent = auto ? 'Står dette på kortet?' : 'Skriv nummeret som står på kortet.';
+    switchBtn.textContent = auto ? 'Annet nummer' : `Bruk ${next}`;
+    switchBtn.classList.toggle('hidden', !next);
+    dayBtns.set(day);
+    dayBox.classList.toggle('hidden', day !== 'annen');
+    dayLink.classList.toggle('hidden', day === 'annen');
+    sizeBtns.set(size);
+    other.classList.toggle('hidden', size !== 'annet');
+    otherLink.classList.toggle('hidden', size === 'annet');
+    if (!locked) save.textContent = noValue() ? `Lagre pall ${noValue()}` : 'Lagre pall';
+  }
+
+  const todayList = h('div');
+  const form = h('form', { class: 'screen', novalidate: true, onsubmit: async (e) => {
     e.preventDefault();
-    setMsg(result, null);
-    const body = {
-      pallet_no: no.value,
-      lay_from: from.value,
-      lay_to: toWrap.classList.contains('hidden') ? from.value : to.value,
-      trays: trayValue(),
-    };
+    if (locked) return;
+    const body = { pallet_no: noValue(), lay_from: layFrom(), lay_to: layTo(), trays: trayValue() };
     // Rask kontroll i nettleseren; serveren kontrollerer alt på nytt.
     const errs = [];
-    if (!no.value.trim()) errs.push('Skriv inn pallnummer.');
+    if (!body.pallet_no) errs.push('Skriv inn pallnummer.');
     if (!body.lay_from) errs.push('Velg verpedato.');
-    if (body.lay_to && body.lay_from && body.lay_from > body.lay_to) errs.push('Verpedato fra kan ikke være senere enn til.');
-    if (!Number.isInteger(body.trays) || body.trays <= 0) errs.push(trays ? 'Antall brett må være et positivt heltall.' : 'Velg pallstørrelse (200 eller 228 brett).');
-    if (errs.length) return setMsg(result, msg('err', errs.join(' ')));
+    if (body.lay_from && body.lay_from > body.lay_to) errs.push('Verpedato fra kan ikke være senere enn til.');
+    if (!Number.isInteger(body.trays) || body.trays <= 0) errs.push(size ? 'Antall brett må være et positivt heltall.' : 'Velg pallstørrelse.');
+    if (errs.length) return setMsg(status, msg('err', errs.join(' ')));
 
-    await busy(save, 'Lagrer …', async () => {
-      try {
-        const { pallet: p } = await api('POST', '/api/pallets', body);
-        store.set('pall.sist', { dato: today(), fra: p.lay_from, til: p.lay_to, brett: p.trays });
-        setMsg(result, msg('ok', `Pall ${p.pallet_no} er lagret`,
-          `Verpet ${period(p.lay_from, p.lay_to)} · ${eggs(p.trays)} · pakket ${fmtDate(p.packed_date)} av ${p.created_by}`));
-        navigator.vibrate?.(60);
-        no.value = '';
-        no.focus();
-        renderToday(todayList);
-        loadNext();
-      } catch (err) {
-        setMsg(result, msg('err', err.message));
-      }
-    });
+    locked = true;
+    save.disabled = true;
+    save.textContent = 'Lagrer …';
+    try {
+      const { pallet: p } = await api('POST', '/api/pallets', body);
+      store.set('pall.sist', { dato: today(), fra: p.lay_from, til: p.lay_to, brett: p.trays });
+      setMsg(status, h('div', { class: 'msg msg-ok slim', role: 'status' },
+        h('div', {}, h('b', {}, `✓ Pall ${p.pallet_no} er lagret`), h('span', { class: 'sub' }, `${num(p.trays)} brett · verpet ${shortPeriod(p.lay_from, p.lay_to)}`)),
+        h('a', { href: `#pall/${p.id}` }, 'Rett')));
+      save.textContent = `✓ ${p.pallet_no} lagret`;
+      navigator.vibrate?.(60);
+      no.value = '';
+      manual = false;
+      renderToday(todayList);
+      // Knappen er låst et øyeblikk etter lagring, slik at et dobbelttrykk ikke registrerer neste pall.
+      await Promise.all([loadNext(), new Promise((r) => setTimeout(r, 1200))]);
+    } catch (err) {
+      // Nummeret byttes bare når serveren sier at det er brukt. Ved nettfeil blir det stående, slik at
+      // et nytt forsøk aldri registrerer neste nummer på samme kort.
+      const used = err.status === 409;
+      if (used && !manual) await loadNext();
+      setMsg(status, msg('err', used ? `Pall ${body.pallet_no} er allerede registrert. Kontroller nummeret på kortet.` : err.message));
+    } finally {
+      locked = false;
+      save.disabled = false;
+      upd();
+    }
   } },
-  field('Pallnummer (fra kortet)', no),
-  nextBtn,
-  h('div', { class: 'row stack-sm' }, field('Verpedato', from), toWrap),
-  toggle,
-  h('div', { class: 'field' }, h('span', { class: 'lbl' }, 'Pallstørrelse'),
-    h('div', { class: 'sizes' }, sizeBtns), otherBtn, otherWrap, eggHint),
-  save);
+  noCard,
+  h('div', { class: 'cols' },
+    h('section', {}, h('h2', {}, 'Verpet'), dayBtns.el, dayLink, dayBox),
+    h('section', {}, h('h2', {}, 'Størrelse'), sizeBtns.el, otherLink, other)),
+  todayList,
+  h('div', { class: 'dock' }, status, save));
 
-  render(h('h1', {}, 'Ny pall'), result, form, todayList);
+  render(form);
+  upd();
   renderToday(todayList);
   loadNext();
-  no.focus();
+  // Når telefonen tas opp igjen kan andre ha registrert paller: hent neste nummer på nytt.
+  onResume = () => { if (!manual && !locked) loadNext(); };
 }
 
 async function renderToday(container) {
   try {
     const { pallets } = await api('GET', '/api/pallets?limit=200');
-    const packed = pallets.filter((p) => p.packed_date === today());
+    const packed = pallets.filter((p) => p.packed_date === today() && !p.voided);
     if (!packed.length) return container.replaceChildren();
     container.replaceChildren(
-      h('h2', {}, `Pakket i dag (${packed.length})`),
-      h('p', { class: 'muted small' }, `Totalt ${eggs(packed.reduce((n, p) => n + p.trays, 0))}`),
-      h('ul', { class: 'small' }, packed.slice(0, 15).map((p) =>
-        h('li', {}, h('a', { href: `#pall/${p.id}` }, `Pall ${p.pallet_no}`), ` · ${period(p.lay_from, p.lay_to)} · ${num(p.trays)} brett · ${p.created_by}`))),
-    );
+      sectionHead('Pakket i dag', `${count(packed.length, 'pall', 'paller')} · ${num(trayTotal(packed))} brett`),
+      h('div', { class: 'pals' }, packed.slice(0, 12).map(palletLink)));
   } catch {
     container.replaceChildren();
   }
@@ -310,237 +374,269 @@ async function renderToday(container) {
 // ---------------------------------------------------------------------------
 // 2. Levering
 // ---------------------------------------------------------------------------
+// Butikken velges først, og butikkene er selve ruten: hver butikk viser hva den får.
+// Ruten lagres på telefonen til den er registrert, så den tåler fanebytte og omlasting.
+
+const ROUTE_KEY = 'pall.rute';
+const STORES_SHOWN = 9; // resten ligger bak «Alle butikker» når det er minst tre til
+
+function savedRoute() {
+  const r = store.get(ROUTE_KEY);
+  return r && r.user === me.user && Array.isArray(r.stops) && r.stops.some((s) => s.pallets?.length) ? r : null;
+}
+/** Prikk på fanen så lenge en rute er påbegynt, men ikke registrert. */
+function updRouteDot() {
+  const on = !!savedRoute();
+  const tab = document.querySelector('.tabs a[data-tab=levering]');
+  tab.classList.toggle('dot', on);
+  tab.title = on ? 'Du har en rute som ikke er registrert' : '';
+}
 
 async function viewDelivery(flash) {
-  const result = h('div');
-  if (flash) result.append(flash);
-  render(h('h1', {}, 'Levering'), result, h('p', { class: 'muted' }, 'Laster paller …'));
+  setTitle('Levering');
+  const result = h('div', {}, flash);
+  render(result, h('p', { class: 'muted' }, 'Laster paller …'));
 
   let pallets, stores;
   try {
     [{ pallets }, stores] = await Promise.all([api('GET', '/api/pallets?status=leverbar&limit=1000'), loadStores(true)]);
   } catch (err) {
-    return render(h('h1', {}, 'Levering'), msg('err', err.message));
+    return render(msg('err', err.message));
   }
   pallets.sort((a, b) => a.pallet_no.localeCompare(b.pallet_no, 'nb', { numeric: true }));
+  const byId = new Map(pallets.map((p) => [p.id, p]));
 
-  // Ruten: leveringer som er lagt til, men ikke lagret ennå. Alt lagres samlet til slutt.
-  const route = [];
-  const inRoute = new Set();
-  const selected = new Set();
-  const sumText = h('span', { class: 'sumtext' });
-  const tiles = h('div', { class: 'tiles' });
-  const filter = h('input', { type: 'search', placeholder: 'Finn pallnummer …', inputMode: 'numeric', 'aria-label': 'Finn pall' });
-  const tileEls = pallets.map((p) => {
-    const cb = h('input', { type: 'checkbox', 'aria-label': `Pall ${p.pallet_no}` });
-    const tile = h('label', { class: 'tile' }, cb,
-      h('div', {}, h('b', {}, `Pall ${p.pallet_no}`), h('small', {}, `Verpet ${period(p.lay_from, p.lay_to)} · ${num(p.trays)} brett`)));
-    cb.addEventListener('change', () => {
-      cb.checked ? selected.add(p.id) : selected.delete(p.id);
-      tile.classList.toggle('sel', cb.checked);
-      updSum();
-    });
-    tile._p = p;
-    tile._cb = cb;
-    return tile;
-  });
-  tiles.append(...tileEls);
-  const stockTitle = h('h2', { style: 'margin-top:0' });
-  const noStock = h('p', { class: 'muted hidden' }, 'Ingen flere paller på lager.');
-
-  function showTiles() {
-    const q = filter.value.trim().toUpperCase();
-    for (const t of tileEls) t.classList.toggle('hidden', inRoute.has(t._p.id) || (!!q && !t._p.pallet_no.includes(q)));
-    const left = pallets.length - inRoute.size;
-    stockTitle.textContent = `1. Velg paller på lager (${left})`;
-    noStock.classList.toggle('hidden', left > 0);
-  }
-  filter.addEventListener('input', showTiles);
-
-  const chosen = () => pallets.filter((p) => selected.has(p.id));
-  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-  const trayTotal = (list) => list.reduce((n, p) => n + p.trays, 0);
-
-  // Butikk
-  const storeSel = h('select', { id: 'store', 'aria-label': 'Butikk' }, storeOptions(stores));
-  const newStoreBox = h('div', { class: 'hidden' });
-  const newStoreBtn = h('button', { type: 'button', class: 'btn-sm', onclick: () => {
-    newStoreBox.classList.toggle('hidden');
-    if (!newStoreBox.classList.contains('hidden')) newStoreBox.querySelector('input').focus();
-  } }, '+ Ny butikk');
-  newStoreBox.append(storeForm(null, async (s) => {
-    storesCache = null;
-    const all = await loadStores(true);
-    storeSel.replaceChildren(...storeOptions(all, s.id));
-    newStoreBox.classList.add('hidden');
-    renderStoreAdmin();
-  }));
-  const storeById = (id) => (storesCache || stores).find((s) => String(s.id) === String(id));
-
-  const orderRef = h('input', { id: 'order_ref', autocomplete: 'off', maxLength: 60, 'aria-label': 'Ordre-/fakturanummer' });
-  // Leveringsdato: felles for hele ruten, og huskes til neste registrering samme dag.
-  const date = h('input', {
-    type: 'date', id: 'delivery_date', 'aria-label': 'Leveringsdato',
-    value: deliveryDateMemo?.day === today() ? deliveryDateMemo.value : today(),
-  });
-  const dateHint = h('div', { class: 'hint' });
-  function updDate() {
-    if (date.value) deliveryDateMemo = { day: today(), value: date.value };
-    dateHint.textContent = !date.value || date.value === today() ? '' : `Obs: datoen er ikke i dag (${fmtDate(today())}).`;
-    dateHint.classList.toggle('warn', !!dateHint.textContent);
-  }
-  date.addEventListener('change', updDate);
-  updDate();
-
-  /** Leser leveringen som fylles ut nå. Tom = null. Ufullstendig = feilmelding. */
-  function currentLine() {
-    const c = chosen();
-    const started = c.length || storeSel.value || orderRef.value.trim();
-    if (!started) return { line: null };
-    const errs = [];
-    if (!c.length) errs.push('Velg minst én pall.');
-    if (!storeSel.value) errs.push('Velg butikk.');
-    if (!orderRef.value.trim()) errs.push('Skriv inn ordre-/fakturanummer.');
-    if (errs.length) return { error: errs.join(' ') };
-    return { line: { pallets: c, store: storeById(storeSel.value), orderRef: orderRef.value.trim() } };
-  }
-
-  function clearCurrent() {
-    for (const t of tileEls) {
-      if (t._cb.checked) { t._cb.checked = false; t.classList.remove('sel'); }
+  // --- Ruten: butikk-id → { order, pallets: Set } ---
+  const stops = new Map();
+  let current = null;
+  let date = deliveryDateMemo?.day === today() ? deliveryDateMemo.value : today();
+  const saved = savedRoute();
+  if (saved) {
+    const gone = [];
+    for (const s of saved.stops) {
+      if (!stores.some((x) => x.id === s.store)) continue;
+      const ids = s.pallets.filter((p) => byId.has(p.id) || !gone.push(p.no)).map((p) => p.id);
+      if (ids.length || s.order) stops.set(s.store, { order: s.order || '', pallets: new Set(ids) });
     }
-    selected.clear();
-    storeSel.value = '';
-    orderRef.value = '';
+    date = saved.date || date;
+    const notes = [];
+    if (gone.length) notes.push(`${gone.length === 1 ? 'Pall' : 'Pallene'} ${gone.join(', ')} er ikke lenger på lager og er tatt ut av ruten.`);
+    if (saved.day !== today() && stops.size) notes.push(`Ruten ble påbegynt ${fmtDate(saved.day)} og er ikke registrert. Kontroller leveringsdatoen.`);
+    if (notes.length) result.append(msg('warn', notes.join(' ')));
+  }
+  const filled = () => [...stops].filter(([, s]) => s.pallets.size)
+    .map(([id, s]) => ({ store: stores.find((x) => x.id === id), order: s.order.trim(), pallets: pallets.filter((p) => s.pallets.has(p.id)) }));
+  function persist() {
+    if (date) deliveryDateMemo = { day: today(), value: date };
+    store.set(ROUTE_KEY, !stops.size ? null : {
+      user: me.user, day: today(), date,
+      stops: [...stops].map(([id, s]) => ({ store: id, order: s.order, pallets: [...s.pallets].map((i) => ({ id: i, no: byId.get(i).pallet_no })) })),
+    });
+    updRouteDot();
   }
 
-  const routeBox = h('div');
-  function renderRoute() {
-    if (!route.length) return routeBox.replaceChildren();
-    const all = route.flatMap((l) => l.pallets);
-    routeBox.replaceChildren(h('div', { class: 'card', id: 'route' },
-      h('h2', { style: 'margin-top:0' }, `Rute: ${count(route.length, 'butikk', 'butikker')} · ${count(all.length, 'pall', 'paller')}`),
-      h('ul', { class: 'route-list' }, route.map((l, i) => h('li', {},
-        h('div', {},
-          h('b', {}, l.store.name), ` · ordre ${l.orderRef}`,
-          h('div', { class: 'small muted' }, `Pall ${l.pallets.map((p) => p.pallet_no).join(', ')} · ${num(trayTotal(l.pallets))} brett`)),
-        h('button', { type: 'button', class: 'btn-link', 'aria-label': `Fjern ${l.store.name} fra ruten`, onclick: () => {
-          for (const p of l.pallets) inRoute.delete(p.id);
-          route.splice(i, 1);
-          renderRoute();
-          showTiles();
-          updSum();
-        } }, 'Fjern')))),
-      h('p', { class: 'hint' }, 'Ingenting er lagret ennå. Ruten lagres samlet når du trykker «Registrer rute».')));
-  }
-
-  const submit = h('button', { type: 'button', class: 'btn-primary' });
-  const addBtn = h('button', { type: 'button', id: 'add_stop', onclick: () => {
-    setMsg(result, null);
-    const { line, error } = currentLine();
-    if (error || !line) return setMsg(result, msg('err', error || 'Velg paller, butikk og ordre-/fakturanummer før du legger til neste butikk.'));
-    route.push(line);
-    for (const p of line.pallets) inRoute.add(p.id);
-    clearCurrent();
-    renderRoute();
-    showTiles();
-    updSum();
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  } }, '+ Flere butikker');
-
-  function updSum() {
-    const c = chosen();
-    sumText.textContent = c.length ? `${count(c.length, 'pall', 'paller')} valgt · ${eggs(trayTotal(c))}` : 'Ingen paller valgt';
-    const n = route.length + (c.length ? 1 : 0);
-    submit.textContent = route.length ? `Registrer rute (${count(n, 'levering', 'leveringer')})` : 'Registrer levering';
-  }
-
-  submit.addEventListener('click', () => {
-    setMsg(result, null);
-    const { line, error } = currentLine();
-    if (error) return setMsg(result, msg('err', error));
-    const lines = line ? [...route, line] : [...route];
-    if (!lines.length) return setMsg(result, msg('err', 'Velg minst én pall.'));
-    if (!date.value) return setMsg(result, msg('err', 'Velg leveringsdato.'));
-    confirmDelivery(lines);
+  // --- Leveringsdato ---
+  const tomorrow = addDays(today(), 1);
+  let otherDate = date !== today() && date !== tomorrow;
+  const dateInput = h('input', { type: 'date', id: 'delivery_date', 'aria-label': 'Leveringsdato', value: date, onchange: () => { date = dateInput.value; upd(); persist(); } });
+  const dateBtns = segment([
+    ['idag', 'I dag', shortDate(today())],
+    ['imorgen', 'I morgen', shortDate(tomorrow)],
+    ['annen', 'Annen dato', ''],
+  ], (v) => {
+    otherDate = v === 'annen';
+    if (!otherDate) date = v === 'idag' ? today() : tomorrow;
+    dateInput.value = date;
+    upd();
+    persist();
   });
 
-  function confirmDelivery(lines) {
+  // --- Butikker, sist brukte først ---
+  const recent = (list) => [...list].sort((a, b) => (b.last_delivery || '').localeCompare(a.last_delivery || '') || a.name.localeCompare(b.name, 'nb'));
+  let showAll = stores.length < STORES_SHOWN + 3;
+  const shops = h('div', { class: 'shops' });
+  let shopEls = [];
+  function drawShops() {
+    shopEls = recent(stores).map((s) => {
+      const sub = h('small');
+      const el = h('button', { type: 'button', class: 'shop', onclick: () => pick(s.id) }, h('b', {}, s.name), sub);
+      return { s, el, sub };
+    });
+    const extra = h('button', { type: 'button', class: 'shop ghost', id: 'all_stores', onclick: () => { showAll = true; upd(); } },
+      h('b', {}, `Alle butikker (${stores.length})`));
+    const add = h('button', { type: 'button', class: 'shop ghost', id: 'new_store', onclick: newStore }, h('b', {}, '+ Ny butikk'));
+    shops.replaceChildren(...shopEls.map((x) => x.el), extra, add);
+    shops._extra = extra;
+  }
+  function pick(id) {
+    // Butikker som ble trykket på uten at noe ble fylt inn, blir ikke med i ruten.
+    if (current !== null && current !== id) {
+      const s = stops.get(current);
+      if (s && !s.pallets.size && !s.order.trim()) stops.delete(current);
+    }
+    current = id;
+    if (!stops.has(id)) stops.set(id, { order: '', pallets: new Set() });
+    order.value = stops.get(id).order;
+    setMsg(result, null);
+    upd();
+    // På telefon ligger pallene på én rad som sveipes: vis de valgte, ellers de laveste numrene.
+    const first = palEls.find((x) => x.el.classList.contains('on'))?.el;
+    palBox.scrollLeft = first ? first.offsetLeft - palBox.offsetLeft - 16 : 0;
+    // Hold valgt butikk og raden etter synlig over pallvalget, så neste trykk ikke krever rulling.
+    const vis = [...shops.children].filter((el) => !el.classList.contains('hidden'));
+    const at = vis.indexOf(shopEls.find((x) => x.s.id === id).el);
+    vis[Math.min(at + 2, vis.length - 1)].scrollIntoView({ block: 'nearest' });
+    vis[at].scrollIntoView({ block: 'nearest' });
+  }
+  function newStore() {
+    openDialog('Ny butikk', storeForm(null, async (s) => {
+      stores = await loadStores(true);
+      closeDialog();
+      drawShops();
+      pick(s.id);
+    }, closeDialog));
+  }
+
+  // --- Ordrenummer og paller for valgt butikk ---
+  const order = h('input', { id: 'order_ref', inputMode: 'numeric', autocomplete: 'off', maxLength: 60, enterKeyHint: 'done',
+    placeholder: 'Kan legges inn senere',
+    oninput: () => { stops.get(current).order = order.value; upd(); persist(); },
+    onkeydown: (e) => { if (e.key === 'Enter') order.blur(); } });
+  const filter = h('input', { type: 'search', class: 'finn', placeholder: 'Finn pall', inputMode: 'numeric', 'aria-label': 'Finn pallnummer', oninput: () => upd() });
+  const manyPallets = pallets.length > 24;
+  if (manyPallets) order.placeholder = 'Kan vente';
+  const orderField = h('div', { class: `orderrow${manyPallets ? ' tre' : ''}` },
+    h('label', { htmlFor: 'order_ref' }, 'Ordrenr.'), order, manyPallets ? filter : null);
+  const palEls = pallets.map((p) => ({ p, el: h('button', { type: 'button', class: 'pal', onclick: () => {
+    const set = stops.get(current).pallets;
+    set.has(p.id) ? set.delete(p.id) : set.add(p.id);
+    upd();
+    persist();
+  } }, h('b', {}, p.pallet_no), h('small', {}, `${num(p.trays)} · ${shortPeriod(p.lay_from, p.lay_to)}`)) }));
+  const palHead = sectionHead('Paller på lager', '');
+  const palHint = h('p', { class: 'muted' });
+  const palBox = h('div', { class: 'pals' }, palEls.map((x) => x.el));
+  let pickBox;
+  const clear = h('button', { type: 'button', class: 'btn-link', id: 'clear_route', onclick: () => {
+    if (!confirm('Tømme ruten? Ingenting er registrert ennå.')) return;
+    stops.clear();
+    current = null;
+    order.value = '';
+    persist();
+    upd();
+  } }, 'Tøm');
+
+  const sum = h('span');
+  const go = h('button', { type: 'button', class: 'btn-primary btn-block', id: 'review', onclick: review });
+
+  function upd() {
+    dateBtns.set(otherDate ? 'annen' : date === today() ? 'idag' : 'imorgen');
+    dateInput.classList.toggle('hidden', !otherDate);
+
+    shopEls.forEach(({ s, el, sub }, i) => {
+      const stop = stops.get(s.id);
+      const n = stop?.pallets.size || 0;
+      const on = current === s.id;
+      el.classList.toggle('on', on);
+      el.classList.toggle('done', !on && n > 0);
+      el.classList.toggle('hidden', !showAll && i >= STORES_SHOWN && !on && !stop);
+      el.setAttribute('aria-pressed', String(on));
+      sub.textContent = n ? `${count(n, 'pall', 'paller')} · ${stop.order.trim() || 'uten ordrenr.'}` : on ? 'Velg paller' : '';
+    });
+    shops._extra.classList.toggle('hidden', showAll || shopEls.every((x) => !x.el.classList.contains('hidden')));
+
+    const name = stores.find((s) => s.id === current)?.name;
+    orderField.classList.toggle('hidden', !name);
+    order.setAttribute('aria-label', `Ordrenummer for ${name || ''}`);
+
+    const taken = new Set([...stops].filter(([id]) => id !== current).flatMap(([, s]) => [...s.pallets]));
+    const mine = stops.get(current)?.pallets || new Set();
+    const q = filter.value.trim().toUpperCase();
+    for (const { p, el } of palEls) {
+      el.classList.toggle('hidden', taken.has(p.id) || (!!q && !p.pallet_no.includes(q) && !mine.has(p.id)));
+      el.classList.toggle('on', mine.has(p.id));
+      el.setAttribute('aria-pressed', String(mine.has(p.id)));
+    }
+    const left = pallets.length - taken.size - mine.size;
+    palHead.lastChild.textContent = pallets.length ? `${left} igjen` : '';
+    palHint.textContent = !pallets.length ? 'Ingen paller på lager. Registrer dem under Ny pall først.'
+      : current === null ? 'Velg butikk først.' : left + mine.size === 0 ? 'Alle paller er fordelt på butikkene.' : '';
+    palHint.classList.toggle('hidden', !palHint.textContent);
+    palBox.classList.toggle('hidden', current === null);
+    pickBox.classList.toggle('active', current !== null);
+
+    const f = filled();
+    const all = f.flatMap((l) => l.pallets);
+    sum.textContent = f.length
+      ? `${count(f.length, 'butikk', 'butikker')} · ${count(all.length, 'pall', 'paller')} · ikke registrert ennå`
+      : current === null ? 'Velg butikk' : 'Velg paller';
+    go.textContent = f.length > 1 ? `Se over ${f.length} leveringer` : 'Se over leveringen';
+    go.disabled = !f.length;
+    clear.classList.toggle('hidden', !f.length);
+  }
+
+  function review() {
+    const lines = filled();
+    const forgotten = [...stops].filter(([, s]) => !s.pallets.size && s.order.trim()).map(([id]) => stores.find((x) => x.id === id).name);
+    if (forgotten.length) return setMsg(result, msg('err', `${forgotten.join(', ')} har ordrenummer, men ingen paller. Velg paller eller fjern ordrenummeret.`));
+    if (!date) return setMsg(result, msg('err', 'Velg leveringsdato.'));
     const all = lines.flatMap((l) => l.pallets);
+    const missing = lines.filter((l) => !l.order).length;
     const errBox = h('div');
-    const ok = h('button', { class: 'btn-primary', onclick: async () => {
-      await busy(ok, 'Lagrer …', async () => {
-        try {
-          const r = await api('POST', '/api/deliveries/batch', {
-            delivery_date: date.value,
-            deliveries: lines.map((l) => ({ store_id: l.store.id, order_ref: l.orderRef, pallet_ids: l.pallets.map((p) => p.id) })),
-          });
-          closeDialog();
-          const d = r.deliveries;
-          const saved = d.flatMap((x) => x.pallets);
-          viewDelivery(msg('ok', d.length === 1 ? 'Levering registrert' : `${d.length} leveringer registrert`,
-            `${count(saved.length, 'pall', 'paller')} · ${eggs(trayTotal(saved))} · ${fmtDate(d[0].delivery.delivery_date)} · ` +
-            d.map((x) => `${x.delivery.store_name}, ordre ${x.delivery.order_ref} (${x.pallets.map((p) => p.pallet_no).join(', ')})`).join(' · ')));
-        } catch (err) {
-          setMsg(errBox, msg('err', err.message));
-        }
-      });
-    } }, lines.length === 1 ? 'Bekreft levering' : `Bekreft ${lines.length} leveringer`);
+    const ok = h('button', { class: 'btn-primary btn-block', id: 'confirm', onclick: () => busy(ok, 'Lagrer …', async () => {
+      try {
+        const { deliveries } = await api('POST', '/api/deliveries/batch', {
+          delivery_date: date,
+          deliveries: lines.map((l) => ({ store_id: l.store.id, order_ref: l.order, pallet_ids: l.pallets.map((p) => p.id) })),
+        });
+        stops.clear();
+        persist();
+        closeDialog();
+        window.scrollTo(0, 0);
+        viewDelivery(receipt(deliveries));
+      } catch (err) {
+        setMsg(errBox, msg('err', err.message));
+      }
+    }) }, lines.length === 1 ? 'Registrer levering' : `Registrer ${lines.length} leveringer`);
     openDialog(
-      h('h2', { style: 'margin-top:0' }, lines.length === 1 ? 'Bekreft levering' : 'Bekreft rute'),
-      h('dl', { class: 'facts' },
-        h('dt', {}, 'Leveringsdato'), h('dd', {}, fmtDate(date.value), date.value === today() ? '' : ' (ikke i dag)')),
-      lines.map((l) => h('div', { class: 'confirm-stop' },
-        h('div', {}, h('b', {}, l.store.name), ` · ordre ${l.orderRef}`),
-        h('ul', { class: 'confirm-list' }, l.pallets.map((p) => h('li', {}, h('b', {}, `Pall ${p.pallet_no}`), h('span', {}, `${num(p.trays)} brett`)))))),
-      h('p', {}, h('b', {}, `Totalt ${count(all.length, 'pall', 'paller')} · ${eggs(trayTotal(all))}`)),
-      errBox,
-      h('div', { class: 'actions' }, ok, h('button', { onclick: closeDialog }, 'Avbryt')),
-    );
-    ok.focus();
-  }
-
-  const storeAdmin = h('details', { class: 'card' });
-  function renderStoreAdmin() {
-    const list = storesCache || stores;
-    storeAdmin.replaceChildren(
-      h('summary', { style: 'font-weight:700;cursor:pointer;min-height:44px;display:flex;align-items:center' }, `Butikker (${list.length})`),
-      list.length ? h('ul', { class: 'history', style: 'margin-top:10px' }, list.map((s) => {
-        const li = h('li', {},
-          h('div', { class: 'what' }, s.name),
-          h('div', { class: 'small muted' }, [s.phone, s.email].filter(Boolean).join(' · ') || 'Ingen kontaktinfo'),
-          h('button', { class: 'btn-link', onclick: () => {
-            li.replaceChildren(storeForm(s, async () => {
-              await loadStores(true);
-              viewDelivery(msg('ok', 'Butikken er oppdatert'));
-            }, () => renderStoreAdmin()));
-          } }, 'Endre'));
-        return li;
-      })) : h('p', { class: 'muted' }, 'Ingen butikker ennå. Bruk «+ Ny butikk».'),
+      lines.length === 1 ? 'Stemmer leveringen?' : 'Stemmer ruten?',
+      h('p', { class: `when-line${date === today() ? '' : ' warn'}` }, `Leveres ${longDate(date)}`),
+      h('ul', { class: 'stoplist' }, lines.map((l) => h('li', {},
+        h('div', {}, h('b', {}, l.store.name), h('span', { class: l.order ? 'muted' : 'miss' }, l.order || 'Uten ordrenr.')),
+        l.pallets.map((p) => h('div', {}, h('span', {}, `Pall ${p.pallet_no}`), h('span', {}, `${num(p.trays)} brett`)))))),
+      h('div', { class: 'dialogdock' },
+        h('p', {}, h('b', {}, `${count(all.length, 'pall', 'paller')} · ${eggs(trayTotal(all))}`)),
+        missing ? h('p', { class: 'small' }, `${missing === lines.length && missing > 1 ? 'Alle' : missing} mangler ordrenummer. Du kan legge dem inn i Oversikt når de er klare i Tripletex.`) : null,
+        errBox, ok, h('button', { class: 'btn-block plain', onclick: closeDialog }, 'Gå tilbake og endre')),
     );
   }
-  renderStoreAdmin();
-  showTiles();
-  updSum();
 
+  function receipt(ds) {
+    const paller = ds.flatMap((d) => d.pallets);
+    const missing = ds.filter((d) => !d.delivery.order_ref).length;
+    return h('div', { class: 'msg msg-ok', role: 'status' },
+      h('span', { class: 'big' }, `✓ ${count(ds.length, 'levering', 'leveringer')} registrert`),
+      h('span', { class: 'sub' }, `${count(paller.length, 'pall', 'paller')} · ${eggs(trayTotal(paller))} · ${longDate(ds[0].delivery.delivery_date)}`),
+      h('ul', { class: 'receipt' }, ds.map((d) => h('li', {}, h('b', {}, d.delivery.store_name), ` ${d.pallets.map((p) => p.pallet_no).join(', ')}`))),
+      missing ? h('a', { href: '#oversikt?status=mangler' }, `Legg inn ordrenummer (${missing} mangler)`) : null);
+  }
+
+  drawShops();
   render(
-    h('h1', {}, 'Levering'),
-    result,
-    routeBox,
-    h('div', { class: 'card' },
-      stockTitle,
-      pallets.length > 8 ? h('div', { style: 'margin-bottom:12px' }, filter) : null,
-      pallets.length ? [tiles, noStock] : h('p', { class: 'muted' }, 'Ingen paller på lager.')),
-    h('div', { class: 'card narrow' },
-      h('h2', { style: 'margin-top:0' }, '2. Butikk og ordre'),
-      h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Butikk'), storeSel),
-      newStoreBtn, newStoreBox,
-      h('div', { style: 'height:12px' }),
-      field('Ordre-/fakturanummer', orderRef),
-      h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Leveringsdato'), date, dateHint)),
-    h('div', { class: 'sumbar' }, sumText, h('div', { class: 'actions', style: 'margin:0' }, addBtn, submit)),
-    storeAdmin,
+    h('div', { class: 'screen' },
+      result,
+      h('div', { class: 'cols lev' },
+        h('div', {},
+          h('section', { class: 'when' }, h('h2', {}, 'Leveres'), dateBtns.el, dateInput),
+          h('section', { 'aria-label': 'Butikk' }, shops)),
+        pickBox = h('section', { id: 'pick' },
+          orderField,
+          palHead, palHint,
+          palBox)),
+      h('div', { class: 'dock' }, h('div', { class: 'docksum' }, sum, clear), go)),
   );
+  upd();
+  persist();
 }
 
 function storeForm(s, onSaved, onCancel) {
@@ -550,7 +646,7 @@ function storeForm(s, onSaved, onCancel) {
   const reason = h('input', { maxLength: 300, placeholder: 'f.eks. skrivefeil i navnet' });
   const out = h('div');
   const btn = h('button', { type: 'submit', class: 'btn-primary btn-sm' }, s ? 'Lagre endring' : 'Lagre butikk');
-  return h('form', { class: 'card', style: 'margin-top:10px', onsubmit: async (e) => {
+  return h('form', { class: 'storeform', onsubmit: async (e) => {
     e.preventDefault();
     e.stopPropagation();
     await busy(btn, 'Lagrer …', async () => {
@@ -577,67 +673,200 @@ function storeForm(s, onSaved, onCancel) {
 // 3. Oversikt og søk
 // ---------------------------------------------------------------------------
 
+const FIRST_PAGE = 100;
+const MAX_ROWS = 1000;
+
 async function viewOverview(params) {
+  setTitle('Oversikt');
   const q = new URLSearchParams(params || '');
-  const result = h('div');
   const stores = await loadStores(true).catch(() => []);
+  let limit = FIRST_PAGE;
+  let seq = 0;
 
-  const no = h('input', { value: q.get('no') || '', inputMode: 'numeric', autocomplete: 'off' });
-  const order = h('input', { value: q.get('order') || '', autocomplete: 'off' });
-  const storeSel = h('select', {}, storeOptions(stores, q.get('store'), 'Alle butikker'));
-  const from = h('input', { type: 'date', value: q.get('from') || '' });
-  const to = h('input', { type: 'date', value: q.get('to') || '' });
-  const dfrom = h('input', { type: 'date', id: 'q_dfrom', value: q.get('dfrom') || '' });
-  const dto = h('input', { type: 'date', id: 'q_dto', value: q.get('dto') || '' });
-  const statusSel = h('select', { id: 'q_status' },
-    [['', 'Alle'], ['lager', 'På lager'], ['levert', 'Levert'], ['sperret', 'Sperret'], ['annullert', 'Annullert']]
-      .map(([v, t]) => h('option', { value: v, selected: v === (q.get('status') || '') }, t)));
-
-  const form = h('form', { class: 'card', onsubmit: (e) => {
-    e.preventDefault();
-    const p = new URLSearchParams();
-    if (no.value.trim()) p.set('no', no.value.trim());
-    if (order.value.trim()) p.set('order', order.value.trim());
-    if (storeSel.value) p.set('store', storeSel.value);
-    if (from.value) p.set('from', from.value);
-    if (to.value) p.set('to', to.value);
-    if (dfrom.value) p.set('dfrom', dfrom.value);
-    if (dto.value) p.set('dto', dto.value);
-    if (statusSel.value) p.set('status', statusSel.value);
-    const hash = `#oversikt?${p}`;
-    if (location.hash === hash) viewOverview(p.toString());
-    else location.hash = hash;
-  } },
-  h('div', { class: 'row' }, field('Pallnummer', no), field('Ordre-/fakturanr', order)),
-  h('div', { class: 'row' }, field('Butikk', storeSel), field('Status', statusSel)),
-  h('div', { class: 'row' }, field('Verpedato fra', from), field('Verpedato til', to)),
-  h('p', { class: 'hint', style: 'margin-top:-8px' }, 'Datosøk finner alle paller der verpeperioden overlapper søkeperioden.'),
-  h('div', { class: 'row' }, field('Levert fra', dfrom), field('Levert til', dto)),
-  h('div', { class: 'actions' },
-    h('button', { type: 'submit', class: 'btn-primary' }, 'Søk'),
-    h('button', { type: 'button', onclick: () => { location.hash = '#oversikt'; } }, 'Nullstill')));
-
-  const recallsBox = h('div');
-  render(h('h1', {}, 'Oversikt og søk'), form, result, recallsBox);
-  renderRecallList(recallsBox);
-
-  let data;
-  try {
-    data = await api('GET', `/api/pallets?${q}&limit=500`);
-  } catch (err) {
-    return setMsg(result, msg('err', err.message));
+  // Søket ligger i adressen, slik at «Tilbake» fra en pall viser samme treff.
+  function setQ(k, v) {
+    v ? q.set(k, v) : q.delete(k);
+    history.replaceState(null, '', `#oversikt${q.size ? `?${q}` : ''}`);
+    load();
   }
-  const pallets = data.pallets;
-  const selected = new Set();
-  const selText = h('span', { class: 'sumtext' });
-  const recallBtn = h('button', { class: 'btn-danger', disabled: true, onclick: () => markAffected(pallets.filter((p) => selected.has(p.id))) }, 'Merk som berørt …');
-  const bar = h('div', { class: 'sumbar hidden' }, selText, recallBtn);
-  const updSel = () => {
-    selText.textContent = `${selected.size} valgt`;
-    recallBtn.disabled = !selected.size;
-    bar.classList.toggle('hidden', !selected.size);
+  const filters = () => {
+    const f = new URLSearchParams(q);
+    f.delete('velg');
+    return f;
   };
 
+  let timer;
+  const search = h('input', {
+    type: 'search', id: 'q', value: q.get('q') || '', placeholder: 'Søk pall, butikk eller ordre', 'aria-label': 'Søk pall, butikk eller ordre',
+    autocomplete: 'off', enterKeyHint: 'search',
+    oninput: () => { clearTimeout(timer); timer = setTimeout(() => setQ('q', search.value.trim()), 250); },
+    onkeydown: (e) => { if (e.key === 'Enter') search.blur(); },
+  });
+
+  const CHIPS = [['', 'Alle'], ['lager', 'På lager'], ['levert', 'Levert']];
+  const chips = CHIPS.map(([v, t]) => h('button', { type: 'button', class: 'chip', 'data-status': v, onclick: () => setQ('status', v) }, t));
+  const moreBtn = h('button', { type: 'button', class: 'chip', id: 'more', onclick: () => { more.classList.toggle('hidden'); updFilters(); } }, 'Filtre');
+  const missingChip = h('button', { type: 'button', class: 'chip on hidden', onclick: () => setQ('status', '') }, 'Mangler ordrenr. ✕');
+
+  const dateField = (k, id) => h('input', { type: 'date', id, value: q.get(k) || '', onchange: (e) => {
+    // Mens årstallet skrives på PC gir nettleseren datoer som år 0002; de hoppes over.
+    if (!e.target.value || e.target.value >= '2000') setQ(k, e.target.value);
+  } });
+  const storeSel = h('select', { id: 'q_store', onchange: () => setQ('store', storeSel.value) }, storeOptions(stores, q.get('store'), 'Alle butikker'));
+  const statusSel = h('select', { id: 'q_status', onchange: () => setQ('status', statusSel.value) },
+    [['', 'Alle'], ['lager', 'På lager'], ['levert', 'Levert'], ['mangler', 'Mangler ordrenummer'], ['sperret', 'Sperret'], ['annullert', 'Annullert']]
+      .map(([v, t]) => h('option', { value: v }, t)));
+  const hasMore = ['store', 'from', 'to', 'dfrom', 'dto'].some((k) => q.get(k)) || ['sperret', 'annullert'].includes(q.get('status'));
+  const more = h('div', { class: `card${hasMore ? '' : ' hidden'}`, id: 'filters' },
+    h('div', { class: 'row' }, field('Butikk', storeSel), field('Status', statusSel)),
+    h('div', { class: 'row' }, field('Verpet fra', dateField('from', 'q_from')), field('Verpet til', dateField('to', 'q_to'))),
+    h('p', { class: 'hint', style: 'margin:-8px 0 16px' }, 'Finner alle paller der verpeperioden overlapper datoene.'),
+    h('div', { class: 'row' }, field('Levert fra', dateField('dfrom', 'q_dfrom')), field('Levert til', dateField('dto', 'q_dto'))),
+    h('button', { type: 'button', class: 'btn-link', onclick: () => { location.hash === '#oversikt' ? viewOverview() : (location.hash = '#oversikt'); } }, 'Nullstill søket'));
+
+  function updFilters() {
+    const st = q.get('status') || '';
+    chips.forEach((c) => {
+      c.classList.toggle('on', c.dataset.status === st);
+      c.setAttribute('aria-pressed', String(c.dataset.status === st));
+    });
+    missingChip.classList.toggle('hidden', st !== 'mangler');
+    statusSel.value = st;
+    moreBtn.setAttribute('aria-expanded', String(!more.classList.contains('hidden')));
+    moreBtn.classList.toggle('on', !more.classList.contains('hidden'));
+  }
+
+  const missingBox = h('div');
+  const result = h('div', { id: 'treff' });
+  const recallsBox = h('div');
+  render(
+    h('div', { class: 'searchbar' }, search, h('div', { class: 'chips' }, chips, moreBtn, missingChip)),
+    more, missingBox, result, recallsBox, storeAdmin(stores),
+    h('p', { class: 'muted small foot' }, `Innlogget som ${me.user}`));
+  renderRecallList(recallsBox);
+  loadMissing();
+  await load();
+
+  /** Påminnelse øverst når leveringer mangler ordrenummer. Vises ikke når alt er i orden. */
+  async function loadMissing() {
+    let n;
+    try { n = (await api('GET', '/api/summary')).missing_orders; } catch { return; }
+    missingBox.replaceChildren(...clean([n ? h('button', { type: 'button', class: 'notice', id: 'missing', onclick: () => setQ('status', 'mangler') },
+      h('b', {}, `${count(n, 'levering', 'leveringer')} mangler ordrenummer`), h('span', {}, 'Legg inn')) : null]));
+  }
+
+  async function load() {
+    const mine = ++seq;
+    updFilters();
+    const f = filters();
+    const searched = f.size > 0;
+    const choosing = q.has('velg');
+    // Uten søk vises de nyeste først. Med søk eller tilbakekalling hentes alt, så summene stemmer.
+    const n = searched || choosing ? MAX_ROWS : limit;
+    let data;
+    try {
+      data = await api('GET', `/api/pallets?${f}${f.size ? '&' : ''}sort=levering&limit=${n}`);
+    } catch (err) {
+      if (mine === seq) setMsg(result, msg('err', err.message));
+      return;
+    }
+    if (mine !== seq) return; // et nyere søk er på vei
+    missingBox.classList.toggle('hidden', searched || choosing);
+    if (choosing) return renderChoice(result, data, f, () => setQ('velg', ''));
+
+    let list = data.pallets;
+    // Siste levering kan være delt av grensen; den vises først når alle pallene er hentet.
+    if (data.truncated && list.at(-1)?.delivery_id) {
+      const cut = list.at(-1).delivery_id;
+      const rest = list.filter((p) => p.delivery_id !== cut);
+      if (rest.some((p) => p.delivery_id)) list = rest;
+    }
+    const by = (st) => list.filter((p) => p.status === st);
+    const stock = by('lager').sort((a, b) => a.pallet_no.localeCompare(b.pallet_no, 'nb', { numeric: true }));
+    const voided = by('annullert');
+    const editOrders = q.get('status') === 'mangler';
+    result.replaceChildren(...clean([
+      searched ? h('p', { class: 'hits', role: 'status' }, h('b', {}, `Treff: ${count(list.length, 'pall', 'paller')}`), list.length ? ` · ${eggs(trayTotal(list))}` : '') : null,
+      data.truncated && searched ? msg('warn', `Viser bare de ${num(list.length)} første. Avgrens søket for å se resten. Eksporten tar med alle.`) : null,
+      !list.length ? h('p', { class: 'muted' }, editOrders ? 'Alle leveringer har ordrenummer.' : searched ? 'Ingen paller funnet.' : 'Ingen paller er registrert ennå.') : null,
+      stock.length ? [sectionHead('På lager', `${count(stock.length, 'pall', 'paller')} · ${sizeSplit(stock)}`), h('div', { class: 'pals' }, stock.map(palletLink))] : null,
+      deliveryDays(by('levert'), editOrders),
+      voided.length ? [sectionHead('Annullert', count(voided.length, 'pall', 'paller')), h('div', { class: 'pals' }, voided.map(palletLink))] : null,
+      data.truncated && !searched && limit < MAX_ROWS
+        ? h('button', { type: 'button', class: 'btn-block plain', id: 'show_more', onclick: () => { limit = Math.min(limit + 200, MAX_ROWS); load(); } }, 'Vis eldre leveringer') : null,
+      h('div', { class: 'actions tools' },
+        h('a', { class: 'btn btn-sm', href: `/api/pallets.csv?${f}`, download: '' }, searched ? 'Eksporter treffet til Excel' : 'Eksporter alle paller til Excel'),
+        h('button', { type: 'button', class: 'btn-sm', id: 'choose', onclick: () => { more.classList.remove('hidden'); setQ('velg', '1'); window.scrollTo(0, 0); } }, 'Velg paller for tilbakekalling')),
+    ]));
+  }
+
+  /** Leveringer samlet per dag, og innenfor dagen per butikk. */
+  function deliveryDays(list, editOrders) {
+    const days = new Map();
+    for (const p of list) {
+      if (!days.has(p.delivery_date)) days.set(p.delivery_date, new Map());
+      const d = days.get(p.delivery_date);
+      if (!d.has(p.delivery_id)) d.set(p.delivery_id, []);
+      d.get(p.delivery_id).push(p);
+    }
+    return [...days].map(([date, ds]) => {
+      const all = [...ds.values()].flat();
+      const stops = [...ds.values()].sort((a, b) => a[0].store_name.localeCompare(b[0].store_name, 'nb'));
+      return [
+        sectionHead(dayName(date), `${count(new Set(all.map((p) => p.store_id)).size, 'butikk', 'butikker')} · ${count(all.length, 'pall', 'paller')}`),
+        h('ul', { class: 'days' }, stops.map((ps) => {
+          const p0 = ps[0];
+          ps.sort((a, b) => a.pallet_no.localeCompare(b.pallet_no, 'nb', { numeric: true }));
+          return h('li', {},
+            h('div', { class: 'stop' }, h('b', {}, p0.store_name),
+              p0.order_ref ? h('span', { class: 'muted' }, p0.order_ref)
+                : editOrders ? null
+                : h('button', { type: 'button', class: 'btn-link miss', onclick: () => setQ('status', 'mangler') }, 'Mangler ordrenr.')),
+            h('div', { class: 'nos' }, ps.map((p) => h('a', { href: `#pall/${p.id}`, class: p.recall_ids.length ? 'berort' : null }, p.pallet_no, p.recall_ids.length ? ' (berørt)' : ''))),
+            editOrders ? orderForm(p0, loadMissing) : null);
+        })),
+      ];
+    });
+  }
+}
+
+/** Felt for å legge inn ordrenummer som manglet da pallen ble levert. */
+function orderForm(p, onSaved) {
+  const input = h('input', { inputMode: 'numeric', autocomplete: 'off', maxLength: 60, enterKeyHint: 'next', placeholder: 'Ordrenummer', 'aria-label': `Ordrenummer for ${p.store_name} ${fmtDate(p.delivery_date)}` });
+  const btn = h('button', { type: 'submit', class: 'btn-primary btn-sm' }, 'Lagre');
+  const err = h('div');
+  const form = h('form', { class: 'orderform', novalidate: true, onsubmit: async (e) => {
+    e.preventDefault();
+    if (btn.disabled) return;
+    if (!input.value.trim()) return setMsg(err, msg('err', 'Skriv inn ordrenummeret.'));
+    await busy(btn, 'Lagrer …', async () => {
+      try {
+        const { delivery } = await api('POST', `/api/deliveries/${p.delivery_id}/order`, { order_ref: input.value });
+        const box = form.parentElement;
+        const nextInput = [...document.querySelectorAll('.orderform input')].find((i) => form.compareDocumentPosition(i) & Node.DOCUMENT_POSITION_FOLLOWING && !form.contains(i));
+        form.replaceWith(h('p', { class: 'saved', role: 'status' }, `✓ Ordrenummer ${delivery.order_ref} er lagret`));
+        nextInput?.focus();
+        onSaved(box);
+      } catch (ex) {
+        setMsg(err, msg('err', ex.message));
+      }
+    });
+  } }, h('div', {}, input, btn), err);
+  return form;
+}
+
+/** Avkrysning av paller for tilbakekalling. Viser alle paller i søket, ikke bare de nyeste. */
+function renderChoice(result, data, f, onCancel) {
+  const pallets = data.pallets;
+  const selected = new Set();
+  const selText = h('div', { class: 'docksum' });
+  const cancelBtn = h('button', { type: 'button', class: 'btn-link', onclick: onCancel }, 'Avbryt');
+  const recallBtn = h('button', { class: 'btn-danger btn-block', id: 'mark', onclick: () => markAffected(pallets.filter((p) => selected.has(p.id))) }, 'Merk som berørt');
+  const updSel = () => {
+    selText.textContent = `${count(selected.size, 'pall', 'paller')} valgt`;
+    dock.classList.toggle('hidden', !selected.size);
+  };
+  const dock = h('div', { class: 'dock' }, selText, recallBtn);
   const rows = pallets.map((p) => {
     const cb = h('input', { type: 'checkbox', 'aria-label': `Velg pall ${p.pallet_no}` });
     const tr = h('tr', {},
@@ -647,7 +876,7 @@ async function viewOverview(params) {
       h('td', { class: 'num', 'data-l': 'Brett' }, num(p.trays)),
       h('td', {}, badges(p)),
       h('td', { 'data-l': 'Butikk' }, p.store_name || '–'),
-      h('td', { 'data-l': 'Ordre' }, p.order_ref || '–'),
+      h('td', { 'data-l': 'Ordre' }, orderText(p)),
       h('td', { 'data-l': 'Levert' }, fmtDate(p.delivery_date) || '–'));
     cb.addEventListener('change', () => {
       cb.checked ? selected.add(p.id) : selected.delete(p.id);
@@ -658,8 +887,7 @@ async function viewOverview(params) {
     tr._p = p;
     return tr;
   });
-
-  const all = h('input', { type: 'checkbox', 'aria-label': 'Velg alle' });
+  const all = h('input', { type: 'checkbox', id: 'choose_all' });
   all.addEventListener('change', () => {
     for (const tr of rows) {
       tr._cb.checked = all.checked;
@@ -668,26 +896,44 @@ async function viewOverview(params) {
     }
     updSel();
   });
-
-  const searched = [...q.keys()].length > 0;
-  const exportLink = h('a', { class: 'btn btn-sm', href: `/api/pallets.csv?${q}`, download: '' },
-    searched ? '⬇ Eksporter treffet til Excel' : '⬇ Eksporter alle paller til Excel');
-  const totalTrays = pallets.reduce((n, p) => n + p.trays, 0);
-  result.replaceChildren(
-    h('h2', {}, searched ? `Treff: ${pallets.length} paller` : `Siste registrerte paller (${pallets.length})`),
-    pallets.length ? h('p', { class: 'muted' }, `Totalt ${eggs(totalTrays)}`,
-      data.truncated ? ' – viser de 500 nyeste, avgrens søket for å se flere (eksporten tar med alle).' : '') : null,
-    pallets.length ? h('div', { class: 'actions', style: 'margin-bottom:12px' }, exportLink) : null,
+  updSel();
+  result.replaceChildren(...clean([
+    h('div', { class: 'sechead' }, h('h2', {}, 'Velg paller for tilbakekalling'), cancelBtn),
+    h('p', { class: 'muted' }, 'Avgrens med søk eller filtre, for eksempel på verpedato. Kryss så av pallene som er berørt.'),
+    data.truncated ? msg('warn', `Søket har flere enn ${num(pallets.length)} paller, og bare disse vises. Avgrens på dato eller butikk før du velger.`) : null,
     pallets.length
-      ? h('div', {},
-          h('label', { class: 'radio' }, all, 'Velg alle i treffet'),
+      ? [h('label', { class: 'radio' }, all, `Velg alle i treffet (${pallets.length})`),
           h('table', { class: 'list selectable' },
             h('thead', {}, h('tr', {}, h('th', {}, ''), h('th', {}, 'Pall'), h('th', {}, 'Verpeperiode'), h('th', { class: 'num' }, 'Brett'),
               h('th', {}, 'Status'), h('th', {}, 'Butikk'), h('th', {}, 'Ordre/faktura'), h('th', {}, 'Levert'))),
-            h('tbody', {}, rows)))
+            h('tbody', {}, rows))]
       : h('p', { class: 'muted' }, 'Ingen paller funnet.'),
-    bar,
-  );
+    dock,
+  ]));
+}
+
+function storeAdmin(stores) {
+  const box = h('details', { class: 'card stores' });
+  const out = h('div');
+  function draw(list) {
+    box.replaceChildren(
+      h('summary', {}, `Butikker (${list.length})`),
+      out,
+      list.length ? h('ul', { class: 'history' }, list.map((s) => {
+        const li = h('li', {},
+          h('div', { class: 'what' }, s.name),
+          h('div', { class: 'small muted' }, [s.phone, s.email].filter(Boolean).join(' · ') || 'Ingen kontaktinfo'),
+          h('button', { class: 'btn-link', onclick: () => {
+            li.replaceChildren(storeForm(s, async (saved) => {
+              draw(await loadStores(true));
+              setMsg(out, msg('ok', `${saved.name} er oppdatert`));
+            }, () => draw(list)));
+          } }, 'Endre'));
+        return li;
+      })) : h('p', { class: 'muted' }, 'Ingen butikker ennå. Legg til den første under Levering.'));
+  }
+  draw(stores);
+  return box;
 }
 
 async function renderRecallList(box) {
@@ -729,7 +975,7 @@ async function markAffected(chosen) {
     });
   } }, `Merk ${chosen.length} ${chosen.length === 1 ? 'pall' : 'paller'} som berørt`);
   openDialog(
-    h('h2', { style: 'margin-top:0' }, 'Tilbakekalling'),
+    'Tilbakekalling',
     h('p', {}, `Valgte paller: ${chosen.map((p) => p.pallet_no).join(', ')}`),
     h('label', { class: 'radio' }, rNew, 'Ny tilbakekalling'),
     field('Kort beskrivelse (valgfritt)', title),
@@ -752,6 +998,7 @@ const FIELD_LABELS = {
 };
 
 async function viewPallet(id, flash) {
+  setTitle('Pall');
   render(h('p', { class: 'muted' }, 'Laster …'));
   let data;
   try {
@@ -768,8 +1015,9 @@ async function viewPallet(id, flash) {
     if (v == null || v === '') return '–';
     if (k === 'delivery_id') {
       const d = dMap.get(v);
-      return d ? `${d.store_name}, ordre ${d.order_ref}` : `#${v}`;
+      return d ? `${d.store_name}, ${d.order_ref ? `ordre ${d.order_ref}` : 'uten ordrenummer'}` : `#${v}`;
     }
+    if (k === 'order_ref' && String(v).toUpperCase() === 'MANGLER') return 'mangler';
     if (k === 'store_id') return sMap.get(v) || `#${v}`;
     if (k === 'recall_id') return rMap.get(v)?.title || `#${v}`;
     if (k === 'blocked' || k === 'voided') return v ? 'Ja' : 'Nei';
@@ -816,7 +1064,7 @@ async function viewPallet(id, flash) {
         }
       });
     } },
-    h('h2', { style: 'margin-top:0' }, title),
+    h('h2', { class: 'first' }, title),
     fields,
     field('Årsak (påkrevd)', reason),
     err,
@@ -840,13 +1088,17 @@ async function viewPallet(id, flash) {
     actions.push(h('button', { class: 'btn-sm', onclick: async () => {
       const stores2 = await loadStores(true);
       const st = h('select', {}, storeOptions(stores2, p.store_id));
-      const order = h('input', { value: p.order_ref, maxLength: 60 });
+      const order = h('input', { value: p.order_ref || '', maxLength: 60, placeholder: 'Mangler' });
       const date = h('input', { type: 'date', value: p.delivery_date });
       reasonForm('Rett levering',
         [h('p', { class: 'hint' }, 'Gjelder hele leveringen, også andre paller på samme levering.'),
           field('Butikk', st), field('Ordre-/fakturanummer', order), field('Leveringsdato', date)],
         'Lagre rettelse',
-        (reason) => api('PUT', `/api/deliveries/${p.delivery_id}`, { store_id: Number(st.value), order_ref: order.value, delivery_date: date.value, reason }));
+        (reason) => api('PUT', `/api/deliveries/${p.delivery_id}`, {
+          store_id: Number(st.value), delivery_date: date.value, reason,
+          // Sendes bare når det er endret, så et nummer andre nettopp la inn ikke blir overskrevet.
+          ...(order.value.trim() !== (p.order_ref || '') ? { order_ref: order.value } : {}),
+        }));
     } }, 'Rett levering'));
     actions.push(h('button', { class: 'btn-sm', onclick: () => reasonForm('Fjern fra levering',
       [h('p', {}, 'Bruk dette bare hvis pallen er ført på feil levering. Pallen blir «på lager» igjen, og den opprinnelige leveringen står i historikken.')],
@@ -867,16 +1119,19 @@ async function viewPallet(id, flash) {
   }
 
   render(
-    h('p', {}, h('a', { href: 'javascript:history.back()' }, '← Tilbake')),
-    h('h1', {}, `Pall ${p.pallet_no} `, badges(p)),
+    h('button', { type: 'button', class: 'btn-link back', onclick: () => { window.history.length > 1 ? window.history.back() : (location.hash = '#oversikt'); } }, '← Tilbake'),
+    h('div', { class: 'palhead' }, h('span', { class: 'bigno' }, p.pallet_no), h('div', {}, badges(p))),
     out,
+    p.order_missing ? h('div', { class: 'card gold' }, h('h2', { class: 'first' }, 'Ordrenummer mangler'),
+      h('p', { class: 'small' }, `Levert til ${p.store_name} ${fmtDate(p.delivery_date)}. Legg inn nummeret fra Tripletex.`),
+      orderForm(p, () => viewPallet(id, msg('ok', 'Ordrenummeret er lagret')))) : null,
     h('div', { class: 'card' },
       h('dl', { class: 'facts' },
         h('dt', {}, 'Verpeperiode'), h('dd', {}, period(p.lay_from, p.lay_to)),
         h('dt', {}, 'Antall'), h('dd', {}, eggs(p.trays)),
         h('dt', {}, 'Pakket'), h('dd', {}, `${fmtDate(p.packed_date)} av ${p.created_by}`),
         h('dt', {}, 'Butikk'), h('dd', {}, p.store_name || '–'),
-        h('dt', {}, 'Ordre/faktura'), h('dd', {}, p.order_ref || '–'),
+        h('dt', {}, 'Ordre/faktura'), h('dd', {}, orderText(p)),
         h('dt', {}, 'Leveringsdato'), h('dd', {}, fmtDate(p.delivery_date) || '–'),
         p.recall_ids.length ? [h('dt', {}, 'Tilbakekalling'),
           h('dd', {}, p.recall_ids.map((rid, i) => [i ? ', ' : '', h('a', { href: `#tilbake/${rid}` }, rMap.get(rid)?.title || `#${rid}`)]))] : null),
@@ -892,6 +1147,7 @@ async function viewPallet(id, flash) {
 // ---------------------------------------------------------------------------
 
 async function viewRecall(id, flash) {
+  setTitle('Tilbakekalling');
   render(h('p', { class: 'muted' }, 'Laster …'));
   let o;
   try {
@@ -964,7 +1220,7 @@ async function viewRecall(id, flash) {
         h('thead', {}, h('tr', {}, h('th', {}, 'Leveringsdato'), h('th', {}, 'Ordre/faktura'), h('th', {}, 'Paller'), h('th', { class: 'num' }, 'Brett'))),
         h('tbody', {}, st.deliveries.map((d) => h('tr', {},
           h('td', { 'data-l': 'Levert' }, fmtDate(d.delivery_date)),
-          h('td', { 'data-l': 'Ordre' }, d.order_ref),
+          h('td', { 'data-l': 'Ordre' }, d.order_ref || 'Mangler'),
           h('td', { 'data-l': 'Paller' }, d.pallets.join(', ')),
           h('td', { class: 'num', 'data-l': 'Brett' }, num(d.trays)))))),
       noticeBox);
@@ -973,7 +1229,7 @@ async function viewRecall(id, flash) {
   const notified = stores.filter((st) => st.notice).length;
   render(
     h('p', {}, h('a', { href: '#oversikt' }, '← Oversikt')),
-    h('h1', {}, recall.title),
+    h('h2', { class: 'recalltitle' }, recall.title),
     h('p', { class: 'muted' }, `Opprettet ${fmtDate(recall.opened_date)} av ${recall.created_by}`),
     out,
     h('div', { class: 'kpis' },
@@ -982,7 +1238,7 @@ async function viewRecall(id, flash) {
       h('div', { class: 'kpi' }, h('b', {}, s.delivered), `levert til ${stores.length} ${stores.length === 1 ? 'butikk' : 'butikker'}`),
       h('div', { class: 'kpi' }, h('b', {}, `${notified}/${stores.length}`), 'butikker varslet')),
     h('div', { class: 'actions', style: 'margin-bottom:16px' },
-      h('a', { class: 'btn', href: `/api/recalls/${id}/csv`, download: '' }, '⬇ Eksporter CSV')),
+      h('a', { class: 'btn', href: `/api/recalls/${id}/csv`, download: '' }, 'Eksporter CSV')),
     h('p', { class: 'msg msg-warn' }, 'Appen sender ingen meldinger. Kontakt butikkene selv, og registrer varslingen her.'),
 
     h('h2', {}, `Paller på lager (${stock.length})`),
@@ -1003,7 +1259,7 @@ async function viewRecall(id, flash) {
         h('td', { class: 'num', 'data-l': 'Brett' }, num(p.trays)),
         h('td', {}, badges(p)),
         h('td', { 'data-l': 'Butikk' }, p.store_name || '–'),
-        h('td', { 'data-l': 'Ordre' }, p.order_ref || '–'),
+        h('td', { 'data-l': 'Ordre' }, orderText(p)),
         h('td', { 'data-l': 'Levert' }, fmtDate(p.delivery_date) || '–'))))),
   );
 }
@@ -1021,6 +1277,7 @@ async function router() {
   if (dialog.open) closeDialog();
   window.scrollTo(0, 0);
   renderedDay = today();
+  onResume = null;
   if (name === 'levering') return viewDelivery();
   if (name === 'oversikt') return viewOverview(query);
   if (name === 'pall' && arg) return viewPallet(Number(arg));
@@ -1038,9 +1295,14 @@ async function start() {
   }
   window.addEventListener('hashchange', router);
   // Ny dag siden skjermbildet ble tegnet (appen har stått åpen over natten): tegn på nytt med dagens dato.
-  const newDay = () => { if (!document.hidden && renderedDay !== today()) router(); };
-  document.addEventListener('visibilitychange', newDay);
-  window.addEventListener('focus', newDay);
+  const resume = () => {
+    if (document.hidden) return;
+    if (renderedDay !== today()) router();
+    else onResume?.();
+  };
+  document.addEventListener('visibilitychange', resume);
+  window.addEventListener('focus', resume);
+  updRouteDot();
   router();
 }
 

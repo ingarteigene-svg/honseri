@@ -109,23 +109,28 @@ ukentlige sikkerhetskopien (`npm run backup`, se under).
 
 ## Bruk
 
-**Ny pall:** Skriv pallnummeret fra kortet, eller trykk **Bruk neste nummer** når forslaget stemmer med kortet. Kontroller verpedato (standard: i dag, eller
-sist brukte dato samme dag). Trykk «Flere verpedager?» hvis pallen dekker flere dager. Trykk
-**200** eller **228** brett (appen husker siste valg), eller «Annet antall» for en ufullstendig pall, og
-trykk **Lagre pall**. Grønn boks betyr lagret i databasen. Pakkedato og bruker lagres automatisk.
+**Ny pall:** Neste pallnummer står stort øverst. Kontroller at det er det samme som på kortet, eller trykk
+**Annet nummer**. Velg verpet **I går** eller **I dag** (eller «Annen dato eller flere dager»), og **200** eller
+**228** brett (eller «Annet antall»). Trykk **Lagre pall**. Appen husker valgene, så neste like pall tar ett trykk.
+Kvitteringen over knappen betyr at pallen er lagret i databasen, og **Rett** åpner den for rettelse. Knappen er
+låst et øyeblikk etter lagring, slik at et dobbelttrykk ikke registrerer to paller.
 
-**Levering:** Kryss av pallene, velg butikk (eller «+ Ny butikk»), skriv ordre-/fakturanummer, og
-kontroller leveringsdato. Trykk **Registrer levering**, kontroller pallnumre og antall brett i
-bekreftelsen, og trykk **Bekreft levering**. Bare paller på lager vises. Butikker kan rettes under «Butikker» nederst.
+**Levering:** Velg leveringsdag, trykk på butikken, og trykk på pallene den skal ha. Ta neste butikk på samme måte.
+Butikkene viser hva de får, og du kan trykke på dem igjen for å endre. Trykk **Se over …** til slutt, kontroller
+dato og paller, og trykk **Registrer**. Hele ruten lagres samlet, og ingenting er lagret før det.
+En påbegynt rute ligger på telefonen til den er registrert eller tømt, og vises som en gul prikk på fanen.
+To ordrer til samme butikk registreres som to runder.
 
-*Flere butikker samme dag (rute):* Fyll ut første butikk og trykk **+ Flere butikker**. Leveringen legges i ruten
-øverst, og du fyller ut neste. Trykk **Registrer rute** til slutt. Hele ruten lagres samlet med felles
-leveringsdato, og ingenting er lagret før du har bekreftet. Leveringsdatoen du velger, huskes resten av dagen.
+*Ordrenummer fra Tripletex* kan vente. La feltet stå tomt, så er leveringen registrert, men merket
+«Mangler». Oversikt minner om det til nummeret er lagt inn. Det krever ikke årsak å legge inn et nummer som mangler,
+men det logges med bruker og tidspunkt. Butikk, pall og dato er alltid påkrevd, så sporingen er hel også uten ordrenummer.
 
-**Oversikt:** Søk på pallnummer, ordre-/fakturanummer, butikk, status, verpedato og/eller leveringsdato. Søk på verpedato finner
+**Oversikt:** Ett søkefelt finner pallnummer, butikk og ordrenummer. Paller på lager står øverst, deretter
+leveringene samlet per dag. **Filtre** har butikk, status, verpedato og leveringsdato. Søk på verpedato finner
 alle paller der verpeperioden **overlapper** søkeperioden, og én dato alene betyr den ene dagen.
-Trykk på et pallnummer for detaljer, rettelser og full historikk. **Eksporter til Excel** laster ned
+Trykk på et pallnummer for detaljer, rettelser og full historikk. **Eksporter alle paller til Excel** laster ned
 alle paller, eller bare søketreffet, som en CSV-fil (semikolon og UTF-8) som åpnes direkte i Excel.
+Butikker rettes under «Butikker» nederst.
 
 **Rettelser (alltid med årsak, alt logges):**
 
@@ -138,8 +143,8 @@ alle paller, eller bare søketreffet, som en CSV-fil (semikolon og UTF-8) som å
 | Sperret ved en feil | «Opphev sperre» |
 
 **Tilbakekalling:**
-1. I Oversikt: søk (typisk på verpedato), og kryss av berørte paller eller «Velg alle i treffet».
-2. **Merk som berørt …**: gi en kort beskrivelse, eller legg til i en eksisterende tilbakekalling.
+1. I Oversikt: trykk **Velg paller for tilbakekalling** nederst. Avgrens, typisk på verpedato, og kryss av berørte paller eller «Velg alle i treffet».
+2. **Merk som berørt**: gi en kort beskrivelse, eller legg til i en eksisterende tilbakekalling.
 3. På tilbakekallingssiden:
    * **Sperr N paller på lager.** Sperrede paller kan ikke leveres.
    * Se **butikker som har mottatt** berørte paller, med paller, brett/egg, leveringsdato og ordrereferanse.
