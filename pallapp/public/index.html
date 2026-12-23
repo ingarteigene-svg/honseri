@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Pallsporing</title>
 <meta name="description" content="Sporbarhet for eggpaller – Klokkargarden">
-<meta name="theme-color" content="#14532d">
+<meta name="theme-color" content="#004225">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/icon-192.png">
@@ -15,14 +15,14 @@
 </head>
 <body>
 <header class="top">
-  <div class="brand">Pallsporing <span>Klokkargarden</span></div>
-  <div class="who" id="who"></div>
+  <h1 id="title">Pallsporing</h1>
+  <div class="brand">Klokkargarden <span id="who"></span></div>
 </header>
 
 <nav class="tabs" aria-label="Hovedmeny">
-  <a href="#ny" data-tab="ny"><span aria-hidden="true">＋</span>Ny pall</a>
-  <a href="#levering" data-tab="levering"><span aria-hidden="true">🚚</span>Levering</a>
-  <a href="#oversikt" data-tab="oversikt"><span aria-hidden="true">🔍</span>Oversikt</a>
+  <a href="#ny" data-tab="ny"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Ny pall</a>
+  <a href="#levering" data-tab="levering"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 6.5h11v10h-11zM13.5 10h4l3.5 3.5v3h-7.5"/><circle cx="7" cy="17.5" r="2"/><circle cx="17" cy="17.5" r="2"/></svg>Levering</a>
+  <a href="#oversikt" data-tab="oversikt"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>Oversikt</a>
 </nav>
 
 <main id="view" tabindex="-1"><p class="muted">Laster …</p></main>
